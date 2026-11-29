@@ -16,10 +16,10 @@
 //   MINOR  新增功能，向后兼容
 //   PATCH  缺陷修复，向后兼容
 
-#define CAPTURE_VERSION_MAJOR 1
-#define CAPTURE_VERSION_MINOR 1
+#define CAPTURE_VERSION_MAJOR 2
+#define CAPTURE_VERSION_MINOR 0
 #define CAPTURE_VERSION_PATCH 0
 
-#define CAPTURE_VERSION_STR   "1.1.0"
+#define CAPTURE_VERSION_STR   "2.0.0"
 
 #endif   // CAPTURE_VERSION_H

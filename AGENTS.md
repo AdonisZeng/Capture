@@ -25,7 +25,7 @@ Windows 桌面录屏应用：捕获主显示器画面 + 可选的系统声音/�
 | `src/main.cpp` | 入口 `wWinMain`：窗口/设备/ImGui 初始化、消息循环、录制状态机（空闲 → recording → saving → 空闲）、UI 动作执行 |
 | `src/app_state.h` | 全局运行状态：录制状态机、预览/截图纹理、UI→主循环动作请求、Toast/错误弹窗 |
 | `src/ui/ui_app.h/.cpp` | 主界面框架：导航/状态栏/页面切换/错误弹窗；设置页（快捷键编辑、开机自启动） |
-| `src/ui/page_capture.h/.cpp` | 截屏页（输出目录/文件名/保存格式/双开关） |
+| `src/ui/page_capture.h/.cpp` | 截屏页（输出目录/文件名/保存格式/「保存后自动复制」开关） |
 | `src/ui/page_record.h/.cpp` | 录屏页：实时预览、输出位置/帧率/分辨率/码率/编码方式/音频配置（系统声音与麦克风各自开关 + 设备选择器 + 增益）、录制控制 |
 | `src/ui/ui_widgets.h/.cpp` | 控件库：按钮/开关/分段/下拉/卡片/路径行/焦点环（主控件自绘，下拉复用原生 popup） |
 | `src/ui/ui_theme.h/.cpp` | 主题：深/浅色配色、间距与控件尺寸常量、字体槽位 |
@@ -331,8 +331,12 @@ Visual Studio 装在 **D 盘**，所以 `where msbuild` / `where cl` 一律找�
 
 ### 标注编辑（`annotate.cpp`）
 
-- `DoShot` 的顺序：`RunSnipping` → `CropImage` → **若动作为 `Annotate` 则 `RunAnnotator`** → 存盘/复制。
-  主窗口的 `RestoreWindowAfterShot` 推迟到标注结束之后，否则会先闪一下主界面再被标注窗口盖住。
+- `DoShot` 的顺序：`RunSnipping` →（若用户点了「标注」则内部已跑过 `RunAnnotator`，
+  结果在 `sel.edited`）→ 按 `sel.action` 输出。标注**在框选模态内部**启动，
+  不是 `DoShot` 里另开一段：遮罩先 `SW_HIDE`、跑编辑器、把标注图写回帧 DIB、
+  `RebuildDim` 重建压暗层、`SW_SHOW` 回来继续显示操作栏。这样用户画完还能
+  接着选复制 / 保存 / 另存为，且能反复进标注（第二次以 `sel.edited` 为底）。
+  主窗口的 `RestoreWindowAfterShot` 仍在整次框选结束后调用，否则会先闪一下主界面。
 - 标注窗口是独立的全屏 `WS_POPUP | WS_EX_TOPMOST | WS_EX_TOOLWINDOW` 普通窗口（非分层窗口），
   **四层 DIB**：`hdcSrc` 原图 → `hdcBase` 原图 + 已提交图形（图像坐标）→
   `hdcStill` 整屏静态层（深色底 + 缩放后的 base + 图片描边）→
@@ -356,6 +360,34 @@ Visual Studio 装在 **D 盘**，所以 `where msbuild` / `where cl` 一律找�
   上限 20 步；超出时丢最旧快照（图形仍在图上，只是不能再撤到那一步）。
 
 ## 变更记录（只记功能级变更，小修不记）
+
+- 2026-11-29 截图的去向改由快捷操作栏按钮决定（v2.0.0；Release|x64 构建通过；
+  配置迁移另用链接真实 `settings.cpp` 的黑盒程序实测 21 项全过）：
+  - **不兼容变更**：删除截屏页的 `shotSaveFile` / `shotCopyClip` / `shotActionBar`
+    三个开关与对应配置键。原来「两个输出开关都关掉 → 截完图什么都不发生」是可达死局，
+    现在截图流程恒显示操作栏，点什么做什么。旧配置读到三个废弃键只忽略、不报错。
+  - **操作栏扩为 7 项**：复制 / 保存 / 另存为 / 标注 / 文字识别 / 分享 / ×。
+    「复制」只进剪贴板不落盘，「文字识别」只识别不落盘，要文件必须点保存类按钮。
+  - **保存**：`NextShotPath` 按模板写进 `ShotOutputDir()`（截屏页目录优先，空则跟随
+    录屏输出目录），`UniquePath` 自动去重。
+  - **另存为**：新增 `PromptShotSavePath`（main.cpp）。**用经典 `GetSaveFileNameW`，
+    不要换成 COM 版 `IFileSaveDialog`**：本进程主线程 `CoInitializeEx` 是
+    `COINIT_MULTITHREADED`，后者 `Show()` 后永久不返回（事件查看器 `AppHangB1`，
+    `0x80000001`）；COM 版要可靠工作需要独立 STA 线程，改造面太大。
+    筛选器由格式表派生；**最终编码格式按用户输入的扩展名反查**（在对话框里把名字改成
+    `.jpg` 就该存 JPEG，不能沿用筛选器），认不出才补当前格式的标准扩展名。
+    默认文件名不能借 `BuildFilePath` 拼——它把空目录补成 `.`，得到 `.\截图.png`
+    这种带路径的"文件名"。链接新增 `comdlg32.lib`（四个配置都要）。
+  - **标注改为在框选模态内部启动**：点「标注」先 `SW_HIDE` 遮罩 → 跑 `RunAnnotator`
+    → 标注图写回帧 DIB → `RebuildDim` 重建压暗层 → `SW_SHOW` 回来重新显示操作栏。
+    好处是画完还能接着选复制/保存/另存为，且可反复进标注（第二次以 `c.edited` 为底，
+    不会丢掉第一遍的图形）。压暗底图的计算因此从 `RunSnipping` 初始化段提成 `RebuildDim`。
+  - **Esc 兜底要重新武装**：标注里按 Esc 是"取消标注"，回到遮罩时那一下按键可能还按着，
+    原来的 `WM_TIMER` 轮询会立刻把整次截图取消掉（刚画好的图全丢）。加 `escArmed`：
+    必须观察到 Esc 抬起一次才重新生效。
+  - **配置迁移**：`shotAutoCopy` 是唯一保留的截图开关（保存/另存为写盘成功后是否顺手
+    进剪贴板）。旧文件没有新键时用旧的 `shotCopyClip` 当初值，用户习惯不被重置。
+  - 踩坑记录里那条「截屏页双开关」的描述已过时，见上方文件结构表。
 
 - 2026-11-15 截图标注编辑器（x64 Release 构建通过；本机 2560×1440 / 96dpi 用模拟输入
   跑完「框选 → 标注 → 完成」全链路实测）：
