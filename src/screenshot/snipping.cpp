@@ -8,6 +8,7 @@
 #define WIN32_LEAN_AND_MEAN
 #define NOMINMAX
 #include "snipping.h"
+#include "screenshot/annotate.h"
 #include "core/log.h"
 #include <windowsx.h>
 #include <imm.h>
@@ -37,7 +38,7 @@ const wchar_t   kHintText[]  = L"移动鼠标选中窗口 · 单击截取窗口 
 const wchar_t   kHintTextLegacy[] = L"按住左键拖出区域 · 单击截全屏 · 方向键微调(Shift=10px) · 回车确认 · Esc 取消";
 // 选区确认、快捷操作栏出现后：遮罩仍覆盖全屏，必须给出明确出口与键位，
 // 否则用户容易以为程序卡住（此时上一条操作说明已被选区内容覆盖）
-const wchar_t   kHintTextConfirm[] = L"选择下方操作：复制 / 标注 / 文字识别 / 分享 · 回车 = 复制 · Esc = 取消";
+const wchar_t   kHintTextConfirm[] = L"选择下方操作：复制 / 保存 / 另存为 / 标注 / 文字识别 / 分享 · 回车 = 复制 · Esc = 取消";
 
 // Esc 兜底轮询定时器：遮罩失焦后 WM_KEYDOWN 收不到 Esc，靠它保证任何焦点状态下都能取消
 constexpr UINT_PTR kEscTimerId = 1;
@@ -96,12 +97,20 @@ struct SnipCtx
     bool actionBar = false;
     bool confirmed = false;          // 选区已确认，正在操作快捷栏
     SnipAction action = SnipAction::None;
+    // 标注：点「标注」后隐藏遮罩、跑标注编辑器，完成后把标注图写回帧缓冲
+    // 并重新显示操作栏，让用户继续选复制 / 保存 / 另存为。
+    // annotated = true 时调用方应使用 edited 而不是原始裁剪图
+    bool pendingAnnotate = false;
+    bool annotated = false;
+    ImageBGRA edited;
+    AnnotateStyle* annotStyle = nullptr;   // 标注样式（由调用方持有并持久化）
+    BYTE* frameBits = nullptr;             // 帧 DIB 的像素首地址（标注时裁剪取像素）
     bool shareOpen = false;          // “分享”子菜单是否展开
     int  barHover  = -1;             // 当前悬停按钮（-1 = 无）
     struct BarLayout
     {
         RECT panel{};
-        RECT copy{}, annotate{}, ocr{}, share{}, close{};
+        RECT copy{}, save{}, saveAs{}, annotate{}, ocr{}, share{}, close{};
         RECT sharePanel{};
         RECT wechat{}, qq{};
         bool valid = false;
@@ -110,6 +119,10 @@ struct SnipCtx
     bool done = false;
     bool canceled = false;
     bool full = false;
+    // Esc 兜底轮询的"解锁"标志：标注编辑器也用 Esc 取消，回到遮罩时那一下按键
+    // 可能还按着（或刚抬起），若不拦一下，定时器会立刻把整次截图取消掉。
+    // 置 false 后必须观察到 Esc 抬起一次才重新武装
+    bool escArmed = true;
 };
 
 SnipCtx* g_ctx = nullptr;   // 同一时刻只可能有一个框选窗口
@@ -341,6 +354,36 @@ void RestoreRegion(HDC dc, const SnipCtx& c, const RECT& r)
     StretchBlt(dc, r.left, r.top, dw, dh, c.hdcFrame, fx, fy, fw, fh, SRCCOPY);
 }
 
+// 重建「压暗底图」：帧 DIB -> 主显示器矩形拉伸 -> 逐通道乘压暗系数。
+// 初始化时算一次；标注改写了帧 DIB 之后必须重跑，否则遮罩上的标注结果是旧的
+void RebuildDim(SnipCtx& c)
+{
+    if (!c.hdcDim || !c.hdcFrame)
+        return;
+    {
+        HBRUSH bg = CreateSolidBrush(kOffscreenBg);
+        RECT whole{ 0, 0, c.winW, c.winH };
+        FillRect(c.hdcDim, &whole, bg);
+        DeleteObject(bg);
+    }
+    if (c.monW <= 0 || c.monH <= 0 || c.frameW == 0 || c.frameH == 0)
+        return;
+    SetStretchBltMode(c.hdcDim, COLORONCOLOR);
+    StretchBlt(c.hdcDim, c.monX, c.monY, c.monW, c.monH,
+               c.hdcFrame, 0, 0, (int)c.frameW, (int)c.frameH, SRCCOPY);
+    if (!c.dimBits)
+        return;
+    const size_t stride = (size_t)c.winW * 4;
+    const size_t xBegin = (size_t)c.monX * 4;
+    const size_t xEnd   = std::min<size_t>((size_t)(c.monX + c.monW) * 4, stride);
+    for (int y = c.monY; y < c.monY + c.monH; ++y)
+    {
+        BYTE* row = c.dimBits + (size_t)y * stride;
+        for (size_t i = xBegin; i < xEnd; ++i)
+            row[i] = (BYTE)(row[i] * kDimFactor);
+    }
+}
+
 void DrawAccentBorder(HDC dc, const RECT& r)
 {
     HPEN pen = CreatePen(PS_SOLID, kBorderPx, kAccent);
@@ -359,6 +402,8 @@ enum BarHit
 {
     BarNone = -1,
     BarCopy = 0,
+    BarSave,
+    BarSaveAs,
     BarAnnotate,
     BarOcr,
     BarShare,
@@ -402,12 +447,15 @@ void LayoutActionBar(SnipCtx& c)
         return w < minW ? minW : w;
     };
 
-    const int wCopy  = btnW(L"复制",     BarScale(c, 56));
-    const int wAnnot = btnW(L"标注",     BarScale(c, 56));
-    const int wOcr   = btnW(L"文字识别", BarScale(c, 84));
-    const int wShare = btnW(L"分享",     BarScale(c, 56));
-    const int wClose = btnW(L"×",        BarScale(c, 36));
-    const int barW   = pad * 2 + wCopy + gap + wAnnot + gap + wOcr + gap + wShare + gap + wClose;
+    const int wCopy   = btnW(L"复制",   BarScale(c, 56));
+    const int wSave   = btnW(L"保存",   BarScale(c, 56));
+    const int wSaveAs = btnW(L"另存为", BarScale(c, 68));
+    const int wAnnot  = btnW(L"标注",   BarScale(c, 56));
+    const int wOcr    = btnW(L"文字识别", BarScale(c, 84));
+    const int wShare  = btnW(L"分享",   BarScale(c, 56));
+    const int wClose  = btnW(L"×",      BarScale(c, 36));
+    const int barW    = pad * 2 + wCopy + gap + wSave + gap + wSaveAs + gap +
+                        wAnnot + gap + wOcr + gap + wShare + gap + wClose;
     const int barH   = pad * 2 + btnH;
 
     // 锚点：拖拽/窗口选区用选区本身；整屏截图用主显示器矩形
@@ -432,6 +480,8 @@ void LayoutActionBar(SnipCtx& c)
     c.bar.panel = RECT{ x, y, x + barW, y + barH };
     int bx = x + pad;
     c.bar.copy     = RECT{ bx, y + pad, bx + wCopy, y + pad + btnH }; bx += wCopy + gap;
+    c.bar.save     = RECT{ bx, y + pad, bx + wSave, y + pad + btnH }; bx += wSave + gap;
+    c.bar.saveAs   = RECT{ bx, y + pad, bx + wSaveAs, y + pad + btnH }; bx += wSaveAs + gap;
     c.bar.annotate = RECT{ bx, y + pad, bx + wAnnot, y + pad + btnH }; bx += wAnnot + gap;
     c.bar.ocr      = RECT{ bx, y + pad, bx + wOcr,  y + pad + btnH }; bx += wOcr + gap;
     c.bar.share    = RECT{ bx, y + pad, bx + wShare, y + pad + btnH }; bx += wShare + gap;
@@ -494,6 +544,8 @@ void DrawActionBar(SnipCtx& c, HDC dc)
 
     DrawRoundPanel(dc, c.bar.panel, BarScale(c, kBarRadius), kBarBg, kBarBorder);
     DrawBarButton(c, dc, c.bar.copy,     L"复制",     c.barHover == BarCopy);
+    DrawBarButton(c, dc, c.bar.save,     L"保存",     c.barHover == BarSave);
+    DrawBarButton(c, dc, c.bar.saveAs,   L"另存为",   c.barHover == BarSaveAs);
     DrawBarButton(c, dc, c.bar.annotate, L"标注",     c.barHover == BarAnnotate);
     DrawBarButton(c, dc, c.bar.ocr,      L"文字识别", c.barHover == BarOcr);
     DrawBarButton(c, dc, c.bar.share,    L"分享",     c.barHover == BarShare || c.shareOpen);
@@ -512,6 +564,8 @@ int HitActionBar(const SnipCtx& c, POINT pt)
     if (!c.bar.valid)
         return BarNone;
     if (PtInRect(&c.bar.copy, pt))     return BarCopy;
+    if (PtInRect(&c.bar.save, pt))     return BarSave;
+    if (PtInRect(&c.bar.saveAs, pt))   return BarSaveAs;
     if (PtInRect(&c.bar.annotate, pt)) return BarAnnotate;
     if (PtInRect(&c.bar.ocr, pt))      return BarOcr;
     if (PtInRect(&c.bar.share, pt))    return BarShare;
@@ -595,9 +649,17 @@ void HandleBarClick(SnipCtx& c, int hit)
         c.action = SnipAction::Copy;
         c.done   = true;
         break;
-    case BarAnnotate:
-        c.action = SnipAction::Annotate;
+    case BarSave:
+        c.action = SnipAction::Save;
         c.done   = true;
+        break;
+    case BarSaveAs:
+        c.action = SnipAction::SaveAs;
+        c.done   = true;
+        break;
+    case BarAnnotate:
+        // 不立即结束：先隐藏遮罩进标注编辑器，完成后回来重新显示操作栏
+        c.pendingAnnotate = true;
         break;
     case BarOcr:
         c.action = SnipAction::Ocr;
@@ -738,7 +800,6 @@ void Compose(SnipCtx& c)
     // 7) 快捷操作栏：画在选区/整屏的最上层，命中测试与绘制使用同一份矩形
     if (c.confirmed && c.actionBar)
         DrawActionBar(c, dc);
-
     POINT ptSrc{ 0, 0 };
     SIZE  winSize{ c.winW, c.winH };
     BLENDFUNCTION bf{};
@@ -964,7 +1025,14 @@ LRESULT CALLBACK SnipProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam)
             // 兜底：遮罩失焦后（用户点了其他窗口）WM_KEYDOWN 收不到 Esc，
             // 遮罩会卡住只能右键退出。用异步按键状态轮询，保证任何焦点下都能取消。
             // 不用 WH_KEYBOARD_LL：那会全局拦截键盘，风险与权限要求都高得多。
-            if (GetAsyncKeyState(VK_ESCAPE) & 0x8000)
+            const bool escDown = (GetAsyncKeyState(VK_ESCAPE) & 0x8000) != 0;
+            if (!escDown)
+            {
+                // 必须见到一次抬起才重新武装：从标注编辑器按 Esc 回来时按键可能
+                // 还按着，不拦这一下会把刚画好的截图整张丢掉
+                c->escArmed = true;
+            }
+            else if (c->escArmed)
             {
                 if (c->dragging)
                     ReleaseCapture();
@@ -1039,9 +1107,14 @@ void ReleaseGdi(SnipCtx& c)
 // 对外入口
 // ---------------------------------------------------------------------------
 bool RunSnipping(HINSTANCE hinst, const ImageBGRA& frame, SnipSelection& out,
-                 bool windowPick, bool actionBar)
+                 bool windowPick, bool actionBar, AnnotateStyle* annotStyle)
 {
     out = SnipSelection{};
+    // 没有传标注样式时用一个临时对象：样式只用于预选工具/颜色/线宽，
+    // 截图流程会传配置里的持久化样式，区域录制等传 nullptr 也不影响功能
+    AnnotateStyle localStyle;
+    if (!annotStyle)
+        annotStyle = &localStyle;
     if (!frame.Valid())
     {
         LOG_ERR(L"框选: 底图无效, 无法进入框选");
@@ -1116,6 +1189,7 @@ bool RunSnipping(HINSTANCE hinst, const ImageBGRA& frame, SnipSelection& out,
     c.frameH     = frame.h;
     c.pickWindow = windowPick;
     c.actionBar  = actionBar;
+    c.annotStyle = annotStyle;
     // 主显示器矩形换算到窗口坐标系：单显示器时为 (0,0,winW,winH)，与原逻辑等价
     c.monX   = mon.left - vx;
     c.monY   = mon.top  - vy;
@@ -1129,6 +1203,7 @@ bool RunSnipping(HINSTANCE hinst, const ImageBGRA& frame, SnipSelection& out,
 
     void* bits = nullptr;
     c.hbmFrame = CreateTopDownDib(ref, (int)frame.w, (int)frame.h, &bits);
+    c.frameBits = (BYTE*)bits;
     if (bits && frame.Stride() == (size_t)frame.w * 4)
         memcpy(bits, frame.pixels.data(), frame.pixels.size());
 
@@ -1152,27 +1227,8 @@ bool RunSnipping(HINSTANCE hinst, const ImageBGRA& frame, SnipSelection& out,
     // 压暗底图只在初始化时算一次：先把帧拉伸到「主显示器矩形」（唯一有底图的区域），
     // 其余显示器所在的区域填同色深底，再只对有底图的区域逐通道乘系数。
     // 这样鼠标移动时只有两次 Blt，压暗这类逐像素运算不会跟着鼠标走。
-    {
-        HBRUSH bg = CreateSolidBrush(kOffscreenBg);
-        RECT whole{ 0, 0, vw, vh };
-        FillRect(c.hdcDim, &whole, bg);
-        DeleteObject(bg);
-    }
-    SetStretchBltMode(c.hdcDim, COLORONCOLOR);
-    StretchBlt(c.hdcDim, c.monX, c.monY, c.monW, c.monH,
-               c.hdcFrame, 0, 0, (int)frame.w, (int)frame.h, SRCCOPY);
-    if (c.dimBits)
-    {
-        const size_t stride = (size_t)c.winW * 4;
-        const size_t xBegin = (size_t)c.monX * 4;
-        const size_t xEnd   = std::min<size_t>((size_t)(c.monX + c.monW) * 4, stride);
-        for (int y = c.monY; y < c.monY + c.monH; ++y)
-        {
-            BYTE* row = c.dimBits + (size_t)y * stride;
-            for (size_t i = xBegin; i < xEnd; ++i)
-                row[i] = (BYTE)(row[i] * kDimFactor);
-        }
-    }
+    // 标注会改写帧 DIB，故这一段提成 RebuildDim，标注完成后要重跑一次
+    RebuildDim(c);
 
     const int fontPx = -MulDiv(kFontPx, c.dpi, 96);
     c.hFont = CreateFontW(fontPx, 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE,
@@ -1199,6 +1255,65 @@ bool RunSnipping(HINSTANCE hinst, const ImageBGRA& frame, SnipSelection& out,
     MSG msg{};
     while (!c.done)
     {
+        // 点「标注」后先进标注编辑器：遮罩必须先隐藏（否则编辑器会被它盖住），
+        // 编辑完成再把标注图写回帧缓冲、重新显示操作栏。
+        // 放在循环顶部而不是消息处理里，是为了避免在 WndProc 里再开一层模态循环
+        if (c.pendingAnnotate)
+        {
+            c.pendingAnnotate = false;
+            ShowWindow(hwnd, SW_HIDE);
+            // 进标注前解除 Esc 兜底：标注里按 Esc 是"取消标注"，那一下不该被
+            // 遮罩的定时器当成"取消整次截图"
+            c.escArmed = false;
+
+            ImageBGRA crop;
+            // 二次标注要以「上一次的标注结果」为底，否则第二次会把第一遍的图形全丢掉
+            bool haveCrop = c.annotated ? (crop = c.edited, true)
+                                        : CropImage(frame, FrameRectOf(c), crop);
+            if (!haveCrop)
+            {
+                LOG_ERR(L"标注: 选区裁剪失败");
+            }
+            else
+            {
+                ImageBGRA marked;
+                if (RunAnnotator(hinst, crop, marked, *c.annotStyle))
+                {
+                    c.edited    = std::move(marked);
+                    c.annotated = true;
+                    // 标注图替换帧缓冲里对应区域：之后选复制/保存/另存为都直接
+                    // 用调用方从 edited 取像素，遮罩画面也同步显示标注结果
+                    if (c.frameBits)
+                    {
+                        const RECT fr = FrameRectOf(c);
+                        for (int y = fr.top; y < fr.bottom; ++y)
+                        {
+                            const BYTE* s = c.edited.pixels.data() +
+                                            (size_t)(y - fr.top) * c.edited.Stride();
+                            BYTE* d = c.frameBits + (size_t)y * (size_t)c.frameW * 4 +
+                                      (size_t)fr.left * 4;
+                            memcpy(d, s, (size_t)c.edited.w * 4);
+                        }
+                        // 压暗层与选区还原都从帧 DIB 取样，帧已变，需重建压暗层
+                        RebuildDim(c);
+                    }
+                    LOG_INFO(L"标注: 完成 %ux%u", c.edited.w, c.edited.h);
+                }
+                else
+                {
+                    LOG_INFO(L"标注: 用户取消");
+                }
+            }
+
+            c.hasHover = false;
+            c.shareOpen = false;
+            c.barHover  = BarNone;
+            ShowWindow(hwnd, SW_SHOW);
+            SetForegroundWindow(hwnd);
+            SetFocus(hwnd);
+            Compose(c);
+        }
+
         if (PeekMessageW(&msg, nullptr, 0, 0, PM_REMOVE))
         {
             if (msg.message == WM_QUIT)
@@ -1234,13 +1349,17 @@ bool RunSnipping(HINSTANCE hinst, const ImageBGRA& frame, SnipSelection& out,
     out.ok = true;
     out.fullScreen = c.full;
     out.action = c.action;
+    out.annotated = c.annotated;
+    if (c.annotated)
+        out.edited = std::move(c.edited);
     if (c.full)
         out.px = RECT{ 0, 0, (LONG)c.frameW, (LONG)c.frameH };
     else
         out.px = FrameRectOf(c);
 
-    LOG_INFO(L"框选: 结果 %ld,%ld %ldx%ld (整屏=%d)",
+    LOG_INFO(L"框选: 结果 %ld,%ld %ldx%ld (整屏=%d, 动作=%d, 标注=%d)",
              out.px.left, out.px.top, out.px.right - out.px.left,
-             out.px.bottom - out.px.top, c.full ? 1 : 0);
+             out.px.bottom - out.px.top, c.full ? 1 : 0, (int)out.action,
+             out.annotated ? 1 : 0);
     return true;
 }

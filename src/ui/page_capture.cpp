@@ -49,7 +49,7 @@ void DrawCapturePage(const UiContext& ctx)
     const float gap = pad;
     const float fullW = ImGui::GetContentRegionAvail().x;
 
-    PageTitle("截屏", "截图后可保存为 PNG / JPEG / BMP / TIFF / GIF，或直接复制到剪贴板");
+    PageTitle("截屏", "截图后弹出快捷操作栏：复制到剪贴板、保存到输出目录，或另存为指定路径");
 
     const float fullH = ImGui::GetContentRegionAvail().y;
     const float leftW = (fullW - gap) * 0.55f;
@@ -109,21 +109,11 @@ void DrawCapturePage(const UiContext& ctx)
         SaveSettings(cfg);
 
     ImGui::Dummy(ImVec2(0.0f, Space::Xs));
-    if (ToggleRow("shot_save", "保存为文件", &cfg.shotSaveFile))
+    if (ToggleRow("shot_autocopy", "保存后自动复制到剪贴板", &cfg.shotAutoCopy))
         SaveSettings(cfg);
-    if (ToggleRow("shot_clip", "复制到剪贴板", &cfg.shotCopyClip))
-        SaveSettings(cfg);
-    if (ToggleRow("shot_actionbar", "截图后显示快捷操作栏", &cfg.shotActionBar))
-        SaveSettings(cfg);
-    // 双输出全关是可达的死局，必须当场说明后果而不是静默无反应；
-    // 快捷操作栏开启时仍可通过栏内按钮显式复制/识别/分享
-    if (!cfg.shotSaveFile && !cfg.shotCopyClip)
-    {
-        if (cfg.shotActionBar)
-            HintTextColored("不会自动存盘/复制，但快捷操作栏里的按钮仍可用", Pal::Warning());
-        else
-            HintTextColored("两种输出都已关闭，截图不会产生任何结果", Pal::Warning());
-    }
+    HintText("截图后一律先显示快捷操作栏：复制只进剪贴板、不落盘；保存直接存到上面的目录；另存为可自己选路径");
+    if (cfg.shotAutoCopy)
+        HintText("点「保存」或「另存为」写盘成功后，会自动把图片复制到剪贴板");
 
     ImGui::EndChild();
     PopCardStyle();

@@ -292,6 +292,10 @@ bool LoadSettings(Settings& s)
     }
 
     int parsed = 0;
+    // 旧配置迁移：1.1.0 及更早有三个截图开关（shotSaveFile / shotCopyClip /
+    // shotActionBar），1.2.0 起全部移除，只留 shotAutoCopy。旧文件里没有新键时，
+    // 用旧的「复制到剪贴板」当新开关初值，用户原来的习惯不至于被重置成默认值
+    bool sawAutoCopy = false, sawOldCopyClip = false, oldCopyClip = false;
     // 第一个键之前没有逗号，故不能无条件 Eat(',')：那样光标停在 '"' 上，
     // 逗号与 '}' 都吃不到，循环会在读第一个键之前就 break —— 整个文件一个键都不加载，
     // 每次启动全部回到默认值（实测 27 个键 -> parsed=0，详见 AGENTS.md）
@@ -355,15 +359,20 @@ bool LoadSettings(Settings& s)
             else if (key == "includeCursor") s.includeCursor= (val == "true");
             else if (key == "openFolderAfterRec") s.openFolderAfterRec = (val == "true");
             else if (key == "hwEncode")      s.hwEncode     = (val == "true");
-            else if (key == "shotSaveFile")  s.shotSaveFile = (val == "true");
-            else if (key == "shotCopyClip")  s.shotCopyClip = (val == "true");
-            else if (key == "shotActionBar") s.shotActionBar = (val == "true");
+            else if (key == "shotAutoCopy")  { s.shotAutoCopy = (val == "true"); sawAutoCopy = true; }
+            // 旧版本（1.1.0 及更早）的三个截图开关已废弃：读到就忽略。旧的
+            // 「复制到剪贴板」只用来给新开关「保存后自动复制」补一个初值（见循环外）
+            else if (key == "shotCopyClip")  { oldCopyClip = (val == "true"); sawOldCopyClip = true; }
+            else if (key == "shotSaveFile" || key == "shotActionBar") { /* 已移除，忽略 */ }
             else if (key == "darkMode")      s.darkMode     = (val == "true");
             else if (key == "autoStart")     s.autoStart    = (val == "true");
             else if (key == "updateAutoCheck") s.updateAutoCheck = (val == "true");
             else parsed++;
         }
     }
+
+    if (!sawAutoCopy && sawOldCopyClip)
+        s.shotAutoCopy = oldCopyClip;
 
     FillDefaults(s);
     LOG_INFO(L"配置已加载: %s (未识别键 %d)", path.c_str(), parsed);
@@ -412,9 +421,7 @@ bool SaveSettings(const Settings& s)
     fprintf(f, "  \"audioBitrate\": %d,\n",     s.audioBitrate);
     fprintf(f, "  \"includeCursor\": %s,\n",    s.includeCursor ? "true" : "false");
     fprintf(f, "  \"openFolderAfterRec\": %s,\n", s.openFolderAfterRec ? "true" : "false");
-    fprintf(f, "  \"shotSaveFile\": %s,\n",     s.shotSaveFile ? "true" : "false");
-    fprintf(f, "  \"shotCopyClip\": %s,\n",     s.shotCopyClip ? "true" : "false");
-    fprintf(f, "  \"shotActionBar\": %s,\n",    s.shotActionBar ? "true" : "false");
+    fprintf(f, "  \"shotAutoCopy\": %s,\n",    s.shotAutoCopy ? "true" : "false");
     fprintf(f, "  \"shotFormat\": %d,\n",       s.shotFormat);
     fprintf(f, "  \"shotAnnotTool\": %d,\n",    s.shotAnnotTool);
     fprintf(f, "  \"shotAnnotColor\": %d,\n",   s.shotAnnotColor);

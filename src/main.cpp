@@ -4,11 +4,13 @@
 #define WIN32_LEAN_AND_MEAN
 #define NOMINMAX
 #include <windows.h>
+#include <commdlg.h>        // GetSaveFileNameW（另存为）
 #include <mfapi.h>
 #include <shellapi.h>
 #include <wrl/client.h>
 #include <string>
 #include <vector>
+#include <algorithm>   // std::max：另存为对话框的文件名缓冲
 #include <cstdio>
 #include <thread>
 
@@ -241,13 +243,7 @@ static void RestoreWindowAfterShot()
 // 发起一次截图：先隐藏主窗口，等新帧到达后再进框选（见主循环的 WaitFrame）
 static void BeginShot()
 {
-    // 快捷操作栏开着时，即使自动存盘/复制都关，工具栏里的复制/识别/分享仍能产出结果，
-    // 故不再拦截；只有旧流程（工具栏关闭）才需要至少一种输出方式
-    if (!g_cfg.shotActionBar && !g_cfg.shotSaveFile && !g_cfg.shotCopyClip)
-    {
-        g_st.errPopup = "截图的两种输出方式（存盘 / 复制到剪贴板）都已关闭，请在截屏页开启至少一种";
-        return;
-    }
+    // 输出去向完全由快捷操作栏决定，不再有「两种输出都关」的死局，故无需拦截
     if (g_shotPhase != ShotPhase::None)
         return;   // 上一次框选还没结束（理论上不会，框选是模态的）
 
@@ -268,7 +264,106 @@ static void BeginShot()
     g_shotPhase = ShotPhase::WaitFrame;
 }
 
-// 真正执行：抓帧 -> 框选 -> 裁剪 -> 输出
+// 截图输出目录：截屏页单独设置过就用它，否则跟随录屏的输出目录
+static std::wstring ShotOutputDir()
+{
+    return g_cfg.shotDir.empty() ? g_cfg.saveDir : g_cfg.shotDir;
+}
+
+// 按设置里的模板生成一个「不覆盖已有文件」的完整路径
+static std::wstring NextShotPath(const std::wstring& dir, int fmt)
+{
+    // 模板里手打的扩展名要先去掉，否则与所选格式冲突（如 JPEG + "截图.png"）
+    return UniquePath(dir, StripImageExtension(g_cfg.shotPattern),
+                      ShotFormatExt(fmt), g_shotSeq);
+}
+
+// 另存为：弹系统「保存文件」对话框，用户选定路径后才写盘。
+// 返回 false = 用户取消。format 既是输入（初始筛选器/默认扩展名）也是输出
+// （最终按文件扩展名确定的编码格式），这样用户能在对话框里直接换格式。
+//
+// 用经典的 GetSaveFileNameW 而不是 IFileSaveDialog：后者实测在本进程（主线程
+// CoInitializeEx 为 COINIT_MULTITHREADED，MTA）上 Show() 后永久不返回，
+// 事件查看器记录 AppHangB1（0x80000001）。COM 版文件对话框在 MTA 下需要
+// 独立 STA 线程才能可靠工作，而本程序线程模型都是 MTA，改造面太大；
+// GetSaveFileNameW 不碰 COM，任何 apartment 都安全。
+static bool PromptShotSavePath(std::wstring& path, int& format)
+{
+    if (format < 0 || format >= ShotFormatCount)
+        format = ShotFormatPng;
+
+    // 筛选器由格式表派生（扩展名/文案同源），新增格式时这里不用改。
+    // 结尾必须是"双 NUL"结束，故用 vector 持有并在最后补一个 0
+    std::wstring filter;
+    std::wstring labels[ShotFormatCount];
+    for (int i = 0; i < ShotFormatCount; ++i)
+    {
+        labels[i] = Utf8ToWide(ShotFormatLabel(i));
+        filter += labels[i];
+        filter.push_back(L'\0');
+        filter += std::wstring(L"*") + ShotFormatExt(i);
+        filter.push_back(L'\0');
+    }
+    filter.push_back(L'\0');
+
+    // 默认文件名与「保存」按钮同一套模板（序号固定 1，只做预览）。
+    // 不能借 BuildFilePath 拼：它会把空目录补成 "."，得到 ".\截图.png" 这种
+    // 带路径的"文件名"，对话框里会显示成一整条相对路径
+    const wchar_t* ext = ShotFormatExt(format);
+    std::wstring defName = ExpandPattern(StripImageExtension(g_cfg.shotPattern), 1);
+    if (defName.empty())
+        defName = ExpandPattern(L"截图_{date}_{time}", 1);
+    defName += ext;
+
+    // 初始目录取截图输出目录：用户上次存到哪里，这次就从哪里开始
+    const std::wstring dir = ShotOutputDir();
+    std::wstring initial = dir.empty() ? defName : (dir + L"\\" + defName);
+    std::vector<wchar_t> nameBuf(initial.begin(), initial.end());
+    nameBuf.resize(std::max<size_t>(nameBuf.size() + 1, MAX_PATH * 2), 0);
+
+    OPENFILENAMEW ofn{};
+    ofn.lStructSize = sizeof(ofn);
+    ofn.hwndOwner   = g_hwnd;
+    ofn.lpstrFilter = filter.c_str();
+    ofn.nFilterIndex = (DWORD)format + 1;   // 接口索引从 1 开始
+    ofn.lpstrFile   = nameBuf.data();
+    ofn.nMaxFile    = (DWORD)nameBuf.size();
+    ofn.lpstrDefExt = ext + 1;              // 不带点
+    ofn.lpstrTitle  = L"另存截图";
+    ofn.Flags = OFN_EXPLORER | OFN_PATHMUSTEXIST | OFN_OVERWRITEPROMPT |
+                OFN_NOCHANGEDIR;
+
+    if (!GetSaveFileNameW(&ofn))
+        return false;   // 用户取消，或对话框打开失败，两种都按"不保存"处理
+
+    path.assign(nameBuf.data());
+    if (path.empty())
+        return false;
+
+    // 编码格式按最终扩展名定：用户在对话框里把文件名改成 .jpg 就该存 JPEG，
+    // 不能沿用筛选器的 PNG（否则扩展名与实际编码不一致）。认不出的扩展名
+    // 退回筛选器选择的格式，并补上该格式的标准扩展名
+    std::wstring chosen;
+    for (int i = 0; i < ShotFormatCount; ++i)
+    {
+        const size_t n = wcslen(ShotFormatExt(i));
+        if (path.size() > n &&
+            _wcsicmp(path.c_str() + path.size() - n, ShotFormatExt(i)) == 0)
+        {
+            chosen = ShotFormatExt(i);
+            format = i;
+            break;
+        }
+    }
+    if (chosen.empty())
+    {
+        path += ShotFormatExt(format);
+        LOG_INFO(L"另存为: 扩展名无法识别, 已按所选格式补为 %s", path.c_str());
+    }
+    return true;
+}
+
+// 真正执行：抓帧 -> 框选（含快捷操作栏与标注）-> 按所选动作输出
 static void DoShot()
 {
     g_shotPhase = ShotPhase::None;
@@ -282,8 +377,11 @@ static void DoShot()
         return;
     }
 
+    // 标注编辑器在框选模态内部启动（标注完成会重新显示操作栏，让用户再选去向），
+    // 故这里只负责把上次的样式传进去、结束后回写
+    AnnotateStyle style{ g_cfg.shotAnnotTool, g_cfg.shotAnnotColor, g_cfg.shotAnnotWidth };
     SnipSelection sel;
-    const bool ok = RunSnipping(GetModuleHandleW(nullptr), img, sel, true, g_cfg.shotActionBar);
+    const bool ok = RunSnipping(GetModuleHandleW(nullptr), img, sel, true, true, &style);
     if (!ok)
     {
         // 取消是用户主动选择，给一次可见反馈，否则会以为程序没反应
@@ -292,62 +390,58 @@ static void DoShot()
         return;
     }
 
-    ImageBGRA cropped;
-    if (!CropImage(img, sel.px, cropped))
+    const bool styleChanged = style.tool  != g_cfg.shotAnnotTool
+                           || style.color != g_cfg.shotAnnotColor
+                           || style.width != g_cfg.shotAnnotWidth;
+    g_cfg.shotAnnotTool  = style.tool;
+    g_cfg.shotAnnotColor = style.color;
+    g_cfg.shotAnnotWidth = style.width;
+    if (styleChanged)
+        SaveSettings(g_cfg);
+
+    if (sel.annotated)
     {
-        RestoreWindowAfterShot();
-        g_st.errPopup = "截图区域无效，请重新框选";
-        LOG_ERR(L"截图失败: 裁剪区域无效");
-        return;
+        // 标注图已在框选里按选区裁剪好，尺寸与 px 一致，直接用
+        img = std::move(sel.edited);
     }
-    img = std::move(cropped);
-
-    const SnipAction action = sel.action;
-
-    // 标注：裁剪之后、输出之前插入编辑环节。主窗口此时仍保持隐藏，
-    // 否则会先闪一下主界面再被标注窗口盖住（恢复统一放到标注结束后）
-    if (action == SnipAction::Annotate)
+    else
     {
-        AnnotateStyle style{ g_cfg.shotAnnotTool, g_cfg.shotAnnotColor, g_cfg.shotAnnotWidth };
-        ImageBGRA edited;
-        if (!RunAnnotator(GetModuleHandleW(nullptr), img, edited, style))
+        ImageBGRA cropped;
+        if (!CropImage(img, sel.px, cropped))
         {
             RestoreWindowAfterShot();
-            g_st.SetToast(L"已取消截图");
-            LOG_INFO(L"标注: 用户取消");
+            g_st.errPopup = "截图区域无效，请重新框选";
+            LOG_ERR(L"截图失败: 裁剪区域无效");
             return;
         }
-
-        const bool styleChanged = style.tool  != g_cfg.shotAnnotTool
-                               || style.color != g_cfg.shotAnnotColor
-                               || style.width != g_cfg.shotAnnotWidth;
-        g_cfg.shotAnnotTool  = style.tool;
-        g_cfg.shotAnnotColor = style.color;
-        g_cfg.shotAnnotWidth = style.width;
-        if (styleChanged)
-            SaveSettings(g_cfg);
-
-        img = std::move(edited);
+        img = std::move(cropped);
     }
 
     RestoreWindowAfterShot();
-    // 快捷操作栏的「复制」「分享」本身就以剪贴板为载体，即使自动复制开关关闭也必须复制；
-    // 「文字识别」只按开关决定要不要顺带把图片放进剪贴板
-    const bool wantCopy = g_cfg.shotCopyClip ||
-                          action == SnipAction::Copy ||
-                          action == SnipAction::ShareWeChat ||
-                          action == SnipAction::ShareQQ;
 
-    bool saved = false, copied = false;
-    bool saveFailed = false;
-    const int fmt = g_cfg.shotFormat;
-    const std::wstring fmtName = Utf8ToWide(ShotFormatShortName(fmt));
-    if (g_cfg.shotSaveFile)
+    const SnipAction action = sel.action;
+    int fmt = g_cfg.shotFormat;
+    if (fmt < 0 || fmt >= ShotFormatCount)
+        fmt = ShotFormatPng;
+
+    bool saved = false, copied = false, saveFailed = false;
+    std::wstring path;
+
+    // ---- 保存类动作：写盘，再按「保存后自动复制」开关决定是否顺手进剪贴板 ----
+    if (action == SnipAction::Save || action == SnipAction::SaveAs)
     {
-        std::wstring dir = g_cfg.shotDir.empty() ? g_cfg.saveDir : g_cfg.shotDir;
-        // 模板里手打的扩展名要先去掉，否则与所选格式冲突（如 JPEG + "截图.png"）
-        std::wstring pattern = StripImageExtension(g_cfg.shotPattern);
-        std::wstring path = UniquePath(dir, pattern, ShotFormatExt(fmt), g_shotSeq);
+        if (action == SnipAction::Save)
+        {
+            path = NextShotPath(ShotOutputDir(), fmt);
+        }
+        else if (!PromptShotSavePath(path, fmt))
+        {
+            // 另存为取消：什么都没发生，不能把「上次截图」也改掉
+            g_st.SetToast(L"已取消另存为");
+            LOG_INFO(L"截图: 另存为被取消");
+            return;
+        }
+
         if (SaveImage(path, img, fmt))
         {
             saved = true;
@@ -356,17 +450,23 @@ static void DoShot()
         }
         else
         {
-            // 存盘错误延迟到分支末尾统一汇总：先写 errPopup 会被后面的
-            // 「复制失败」无条件覆盖，用户只能看到后一条
             saveFailed = true;
         }
     }
+
+    // 复制：点「复制」「分享」时必须复制（功能本身以剪贴板为载体）；
+    // 保存类动作只在「保存后自动复制到剪贴板」开关打开时复制
+    const bool wantCopy = action == SnipAction::Copy ||
+                          action == SnipAction::ShareWeChat ||
+                          action == SnipAction::ShareQQ ||
+                          (saved && g_cfg.shotAutoCopy);
     if (wantCopy)
         copied = CopyToClipboard(img);
 
     // errPopup 是 UTF-8 的 std::string（与 ImGui 文本一致），不要走 Utf8ToWide
     const std::string saveError = std::string("保存 ") + ShotFormatShortName(fmt) +
                                   " 失败，请检查目录权限";
+    const std::wstring fmtName = Utf8ToWide(ShotFormatShortName(fmt));
 
     // 保留像素供"再次复制"、缩略图显示与文字识别
     g_st.lastShot = std::move(img);
@@ -379,42 +479,32 @@ static void DoShot()
     if (!saved)
         g_st.shotPath.clear();
 
-    if (action == SnipAction::None)
+    if (action == SnipAction::Copy || action == SnipAction::None)
     {
-        // 快捷操作栏关闭：保持原有「松手即存盘/复制」的行为与提示
-        if (saved && copied)
-            g_st.SetToast(L"已保存 " + fmtName + L" 并复制到剪贴板");
-        else if (saved)
-            g_st.SetToast(L"已保存 " + fmtName + L": " + EllipsizePath(g_st.shotPath, 40));
-        else if (copied)
+        // None 只是防御性分支（截图流程恒开操作栏，不会走到）：按最常用的复制处理
+        if (copied)
             g_st.SetToast(L"已复制到剪贴板");
         else
-            g_st.errPopup = saveFailed ? saveError : std::string("截图失败，请查看日志");
+            g_st.errPopup = "复制到剪贴板失败";
     }
-    else if (action == SnipAction::Copy)
+    else if (action == SnipAction::Save || action == SnipAction::SaveAs)
     {
-        if (copied)
+        if (saveFailed)
         {
-            if (saved)
-                g_st.SetToast(L"已保存 " + fmtName + L" 并复制到剪贴板");
-            else
-                g_st.SetToast(L"已复制到剪贴板");
+            g_st.errPopup = saveError;
+        }
+        else if (copied)
+        {
+            g_st.SetToast(L"已保存 " + fmtName + L" 并复制到剪贴板");
         }
         else
         {
-            // 两个输出都失败时一次说清；只写「复制失败」会把存盘错误盖掉
-            g_st.errPopup = saveFailed ? saveError + "\n复制到剪贴板失败"
-                                       : std::string("复制到剪贴板失败");
+            g_st.SetToast(L"已保存 " + fmtName + L": " + EllipsizePath(g_st.shotPath, 40));
         }
     }
     else if (action == SnipAction::Ocr)
     {
-        // 识别分支同样要把存盘结果带给用户，不能只关心 OCR 本身
-        if (saveFailed)
-            g_st.errPopup = saveError;
-        else if (saved)
-            g_st.SetToast(L"已保存 " + fmtName + L"，正在识别文字…");
-
+        // 文字识别只识别、不落盘（图片去向由用户单独点复制/保存决定）
         if (OcrBusy())
         {
             g_st.SetToast(L"上一次文字识别还在进行，请稍候");
@@ -436,48 +526,20 @@ static void DoShot()
         const wchar_t* appName = weChat ? L"微信" : L"QQ";
         if (!copied)
         {
-            g_st.errPopup = saveFailed ? saveError + "\n复制到剪贴板失败，无法分享"
-                                       : std::string("复制到剪贴板失败，无法分享");
+            g_st.errPopup = "复制到剪贴板失败，无法分享";
+        }
+        else if (ActivateShareApp(weChat ? ShareApp::WeChat : ShareApp::QQ))
+        {
+            wchar_t msg[200];
+            swprintf_s(msg, L"图片已复制，请在%s中按 Ctrl+V 发送", appName);
+            g_st.SetToast(msg);
         }
         else
         {
-            // 分享的主链路是剪贴板，存盘失败也必须明确告知（否则只剩一句
-            // 「图片已复制」，用户会以为文件也存好了）
-            if (saveFailed)
-                g_st.errPopup = saveError;
-
-            if (ActivateShareApp(weChat ? ShareApp::WeChat : ShareApp::QQ))
-            {
-                wchar_t msg[200];
-                swprintf_s(msg, saved
-                                   ? L"图片已保存并复制，请在%s中按 Ctrl+V 发送"
-                                   : L"图片已复制，请在%s中按 Ctrl+V 发送", appName);
-                g_st.SetToast(msg);
-            }
-            else
-            {
-                wchar_t msg[240];
-                swprintf_s(msg, saved
-                                   ? L"图片已保存并复制，但未能唤起%s，请手动打开后粘贴"
-                                   : L"图片已复制，但未能唤起%s，请手动打开后粘贴", appName);
-                g_st.SetToast(msg);
-            }
+            wchar_t msg[240];
+            swprintf_s(msg, L"图片已复制，但未能唤起%s，请手动打开后粘贴", appName);
+            g_st.SetToast(msg);
         }
-    }
-    else if (action == SnipAction::Annotate)
-    {
-        // 标注后的输出去向完全跟随两个开关（不像「复制」按钮那样强制复制）。
-        // 都关掉时用户会白画一场，必须明确说出来，而不是静默无结果
-        if (!g_cfg.shotSaveFile && !g_cfg.shotCopyClip)
-            g_st.SetToast(L"标注完成，但「保存为文件」与「复制到剪贴板」都已关闭，结果未输出");
-        else if (saved && copied)
-            g_st.SetToast(L"已保存 " + fmtName + L" 并复制到剪贴板");
-        else if (saved)
-            g_st.SetToast(L"已保存 " + fmtName + L": " + EllipsizePath(g_st.shotPath, 40));
-        else if (copied)
-            g_st.SetToast(L"已复制到剪贴板");
-        else
-            g_st.errPopup = saveFailed ? saveError : std::string("截图失败，请查看日志");
     }
 
     LOG_INFO(L"截图完成: %ux%u, 格式=%hs, 存盘=%d, 剪贴板=%d, 动作=%d",

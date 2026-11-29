@@ -64,9 +64,10 @@ struct Settings
     // ---- 截图 ----
     std::wstring shotDir        = L"";   // 空 = 跟随 saveDir
     std::wstring shotPattern    = L"截图_{date}_{time}";
-    bool         shotSaveFile   = true;  // 存盘
-    bool         shotCopyClip   = true;  // 复制到剪贴板
-    bool         shotActionBar  = true;  // 框选松手后显示快捷操作栏（复制/标注/文字识别/分享/取消）
+    // 截图输出去向完全由快捷操作栏的按钮决定（复制 / 保存 / 另存为 / 标注 / 识别 / 分享），
+    // 不再有「保存为文件」「复制到剪贴板」「显示快捷操作栏」三个开关。
+    // 唯一保留的开关是「保存后自动复制」：点保存/另存为写盘成功后是否顺手进剪贴板
+    bool         shotAutoCopy   = true;  // 保存成功后自动复制到剪贴板
     int          shotFormat     = ShotFormatPng;   // 保存格式：ShotFormat
     // 标注编辑器上次使用的样式（跨会话保留，取值见 screenshot/annotate.h）
     int          shotAnnotTool  = 0;     // AnnotateTool

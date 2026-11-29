@@ -14,15 +14,20 @@
 #include <windows.h>
 #include "screenshot/screenshot.h"
 
-// 快捷操作栏动作（actionBar = false 时恒为 None，走原有的"松手即保存/复制"流程）
+struct AnnotateStyle;   // 定义见 screenshot/annotate.h
+
+// 快捷操作栏动作。截图流程固定启用操作栏（区域录制不启用，其 action 恒为 None），
+// 截图结果去向完全由这里决定，不再有「保存为文件 / 复制到剪贴板」之类的预设开关
 enum class SnipAction
 {
-    None = 0,     // 未启用快捷操作栏
-    Copy,         // 复制到剪贴板
+    None = 0,     // 未启用快捷操作栏（区域录制等非截图流程）
+    Copy,         // 复制到剪贴板（不落盘）
+    Save,         // 保存到设置里的输出目录（文件名按模板 + 自动去重）
+    SaveAs,       // 另存为：弹文件对话框由用户选路径
     Ocr,          // 文字识别
     ShareWeChat,  // 分享到微信
     ShareQQ,      // 分享到 QQ
-    Annotate,     // 进入标注编辑器（与文字识别互斥：两者都是选区确认后的唯一去向）
+    Annotate,     // 进入标注编辑器（标注完成后再弹一次快捷操作栏）
 };
 
 struct SnipSelection
@@ -31,12 +36,20 @@ struct SnipSelection
     bool fullScreen = false;  // 单击桌面空白处得到的整屏选区（区域内无窗口时）
     RECT px{};                // 相对帧左上角的像素坐标，左/上含，右/下不含
     SnipAction action = SnipAction::None;  // 快捷操作栏选择的功能
+    // 用户走过「标注」时置 true，此时 edited 才是最终图像（尺寸与 px 一致），
+    // 调用方应优先使用它，而不是自己再从帧里裁剪
+    bool annotated = false;
+    ImageBGRA edited;
 };
 
 // 模态运行框选：内部自建窗口并跑消息循环，返回前已完成窗口与 GDI 资源销毁。
 // frame 为遮罩底图，调用方须先隐藏主窗口并取到不含自身窗口的最新帧。
 // windowPick = true 时启用「悬停识别窗口 + 单击截窗口」；区域录制传 false 保持原行为。
-// actionBar = true 时松手不立即返回，而是在选区右下角显示快捷操作栏，
-// 用户点复制/文字识别/分享或 ×（取消）后才返回；区域录制传 false。
+// actionBar = true 时松手不立即返回，而是在选区右下角显示快捷操作栏
+// （复制 / 保存 / 另存为 / 标注 / 文字识别 / 分享 / ×），用户点按钮后才返回；
+// 截图流程恒传 true，区域录制传 false。
+// annotStyle 为标注编辑器上次的样式（可为 nullptr，此时不持久化也不影响功能），
+// 标注过程中用户改动会回写到该对象。
 bool RunSnipping(HINSTANCE hinst, const ImageBGRA& frame, SnipSelection& out,
-                 bool windowPick, bool actionBar = false);
+                 bool windowPick, bool actionBar = false,
+                 AnnotateStyle* annotStyle = nullptr);
