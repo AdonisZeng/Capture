@@ -26,7 +26,9 @@ Windows 桌面录屏应用：捕获主显示器画面 + 可选的系统声音/�
 | `src/app_state.h` | 全局运行状态：录制状态机、预览/截图纹理、UI→主循环动作请求、Toast/错误弹窗 |
 | `src/ui/ui_app.h/.cpp` | 主界面框架：导航/状态栏/页面切换/错误弹窗；设置页（快捷键编辑、开机自启动） |
 | `src/ui/page_capture.h/.cpp` | 截屏页（输出目录/文件名/保存格式/「保存后自动复制」开关） |
-| `src/ui/page_record.h/.cpp` | 录屏页：实时预览、输出位置/帧率/分辨率/码率/编码方式/音频配置（系统声音与麦克风各自开关 + 设备选择器 + 增益）、录制控制 |
+| `src/ui/page_record.h/.cpp` | 录屏页：实时预览、输出位置/帧率/分辨率/码率/关键帧间隔(GOP)/分段时长/编码方式/音频配置（系统声音与麦克风各自开关 + 设备选择器 + 增益 + 双音轨）、录制控制 |
+| `src/ui/overlay_bar.h/.cpp` | `OverlayBar*`：录制中悬浮控制条（Win32 GDI 自绘置顶小条，计时 + 暂停/继续 + 麦克风静音 + 停止 + 拖动）。只负责显示与命中，动作经回调交给主循环，不持有业务状态 |
+| `src/ui/live_annot.h/.cpp` | `LiveAnnot*`：录制中实时标注层（全屏置顶分层窗口，GDI+ 画到预乘 alpha DIB，`UpdateLayeredWindowIndirect` 按脏矩形增量上传）。画笔/直线/矩形/椭圆/聚光灯 + 8 色 + 清除/退出；只负责显示与命中，样式持久化与退出处理经回调交给主循环 |
 | `src/ui/ui_widgets.h/.cpp` | 控件库：按钮/开关/分段/下拉/卡片/路径行/焦点环（主控件自绘，下拉复用原生 popup） |
 | `src/ui/ui_theme.h/.cpp` | 主题：深/浅色配色、间距与控件尺寸常量、字体槽位 |
 | `src/settings/settings.h/.cpp` | 用户设置（UTF-8 JSON，原子写入）：目录/文件名模板/帧率/画质/音频（含两路开关、设备 ID、增益）/快捷键/界面/自启动意愿。文件位置 `DataSubDir(L"config") + L"\\settings.json"`；缺失/损坏时自动重建默认配置（损坏另存 `.bak`） |
@@ -38,6 +40,8 @@ Windows 桌面录屏应用：捕获主显示器画面 + 可选的系统声音/�
 | `src/recorder/recorder.h/.cpp` | `Recorder`：MF SinkWriter 封装，码率/硬件加速/音频码率可配；视频走系统内存路径，GPU 回读为立即上下文拷贝 + 双暂存错帧阻塞 Map；`WriteVideoFrame`/`WriteAudio`/`Stop`（Finalize 可能阻塞数秒）/`ReleaseDeviceResources` |
 | `src/audio/audio.h/.cpp` | `AudioCapture`：WASAPI 采集封装（`AudioRole::System` 走 eRender+LOOPBACK，`AudioRole::Mic` 走 eCapture），`Open`/`Start`/`Stop` 三段式，设备 ID 可指定（空 = 默认），输出恒为 48kHz/双声道/16bit（float、单声道源自动转换）；`EnumerateAudioDevices` 供设备选择器使用 |
 | `src/audio/mixer.h/.cpp` | `AudioMixer`：系统声音 + 麦克风双路按时间戳对齐后相加（各路增益 + 硬限幅），窗口内缺失数据填静音；两路都开时才用，单路直接透传 |
+| `src/audio/audio_fx.h/.cpp` | `AudioFx`：麦克风增强链（80Hz 高通 → 噪声门 → AGC → 回声侧链衰减 → 软限幅）。`PushSystemRef` 喂系统声音做参考，`ProcessMic` 就地处理 48kHz/16bit 双声道块；回声抑制是半双工侧链衰减，不是 AEC |
+| `src/core/cli.h/.cpp` | 无界面命令行（`--record` / `--shot`）：自己建 D3D11 + WGC + Recorder，复用 capture/recorder/audio/mixer/screenshot/settings/log；结果路径写 stdout，退出码区分失败原因。必须在单实例互斥量与 `LogInit` 之前调用 |
 | `src/core/hotkey.h/.cpp` | 全局快捷键注册（RegisterHotKey），与应用冲突时回退 |
 | `src/core/trayicon.h/.cpp` | 托盘图标与菜单（隐藏窗口后台驻留） |
 | `src/core/appicon.h/.cpp` | 应用图标加载（exe 资源 IDI_CAPTURE） |
@@ -361,6 +365,144 @@ Visual Studio 装在 **D 盘**，所以 `where msbuild` / `where cl` 一律找�
 
 ## 变更记录（只记功能级变更，小修不记）
 
+- 2026-11-30 P2 批次：HEVC/AV1 + fMP4 / 麦克风增强 + 音画偏移 / 录制中实时标注 /
+  命令行自动化 / 悬浮条可发现性（Release|x64 构建通过）：
+  - **编码格式**（`recorder.cpp` 的 `ProbeCodecSupport`/`CodecOf`）：`MFTEnumEx` 按格式
+    先硬后软两轮枚举；软件轮必须用 `MFT_ENUM_FLAG_ALL & ~MFT_ENUM_FLAG_HARDWARE`
+    （用 ALL 会把硬编 MFT 混进软件结果）。HEVC 设 `MF_MT_MPEG2_PROFILE =
+    eAVEncH265VProfile_Main_420_8`（**SDK 里没有 `MF_MT_MPEG2_MAIN`**），AV1 不设 profile。
+    建流失败按「请求组合 → 纯软编 → 单音轨 → 单音轨+软编」逐级降级；`Init` 前先探测，
+    不可用时给出「本机没有可用的 HEVC/AV1 编码器」而不是让 `AddStream` 报怪错。
+  - **fMP4 平台限制（本机实测，别当成 bug 反复查）**：HEVC + fMP4 的 `BeginWriting`
+    必失败 `0xC00D36B4(MF_E_INVALIDMEDIATYPE)`（换 profile/level/分辨率/硬软编都一样，
+    裸 SinkWriter 同样失败）→ 自动退回标准 MP4 并记 WARN，`IsFragmented()` 返回实际值；
+    AV1 + fMP4 能建流能 Finalize，但 MF 解码器读 3~5 帧后报 `0xC00D36CB`。
+    **fMP4 目前只对 H.264 可靠，UI 文案不得承诺 AV1+fMP4 的播放兼容性。**
+  - **麦克风增强链**（新增 `src/audio/audio_fx.h/.cpp`）：80Hz 二阶 Butterworth 高通 →
+    噪声门（−50dBFS / 6dB 膝 / 5ms 起 / 150ms 放）→ AGC（目标 −18dBFS，0.25~8x，τ=200ms）
+    → 回声侧链衰减（系统声音 −45→−6dBFS 映射到最多 −18dB，300ms 挂起）→ 软限幅（膝 0.95）。
+    **回声抑制是半双工侧链衰减，不是 AEC**，文案必须如实写。
+    只在 `OnMicAudioData` 里就地处理，且必须排在静音分支之后（静音块不该被 AGC 抬高）。
+    音画偏移在时间戳上加 `audioOffsetMs * 10000`（100ns 单位），正数 = 音频延后。
+  - **实时标注层**（新增 `src/ui/live_annot.h/.cpp`）：全屏（虚拟屏）置顶分层窗口，
+    **两层 32bpp top-down DIB**（content = 已提交笔画 / disp = 合成结果），每帧只把脏矩形
+    从 content `memcpy` 到 disp，再用 `UpdateLayeredWindowIndirect` 只推该脏矩形
+    （2560×1440 全屏 32bpp 约 14MB，全量上传会掉帧）。
+    **空像素 alpha 必须是 1 而不是 0**：分层窗口按像素 alpha 做命中测试，alpha=0 会把鼠标
+    透传给下层程序，整块屏幕就画不了。
+    **GDI+ 必须画到 `PixelFormat32bppPARGB` 的 Bitmap 包装上，不能用 `Graphics(HDC)`**：
+    后者走 GDI 路径不保证写 alpha，笔迹会带着底色的 alpha=1，等于看不见。
+    回调走 `PostMessage(WM_APP+0x61)` 异步派发（调用方可能在窗口过程栈上 `LiveAnnotHide`）；
+    Esc 靠 50ms 定时器 `GetAsyncKeyState` 兜底（`WS_EX_NOACTIVATE` 永远收不到 WM_KEYDOWN），
+    且必须 `escArmed`：重新显示时要先观察到 Esc 抬起，否则上一次按住的键会立刻退出。
+  - **命令行**（新增 `src/core/cli.h/.cpp`）：`CliRunFromCommandLine()` 必须在
+    `RunApplyHelper()` 之后、**单实例互斥量与 `LogInit` 之前**调用——GUI 常驻托盘时再跑
+    一次 CLI 会被互斥量判成「已有实例」秒退；而 CLI 内部自己调 `LogInit`，否则
+    capture/recorder 的 `LOG_*` 会写未初始化的临界区。stdout 只输出结果路径（一行一个），
+    进度/告警/错误走 stderr（GUI 子系统要 `AttachConsole` 才看得见）。
+  - **悬浮条可发现性**：它只在 `g_st.recording && showOverlayBar` 时显示，空闲时完全看不到，
+    用户极易以为功能没生效。除录屏页写明出现条件外，新增「预览悬浮控制条（5 秒）」
+    按钮（`AppState::wantOverlayPreview` + 主循环 `g_overlayPreviewUntil`），
+    并在开始录制处补 `LOG_INFO`——这是排查「录制时没看到悬浮条」的唯一线索。
+  - **配置新增九键**：`videoCodec` / `fragmentedMp4` / `micAgc` / `micDenoise` /
+    `micEchoSuppress` / `audioOffsetMs`（−200..200）/ `hotkeyAnnot` /
+    `liveAnnotTool`（0..4）/ `liveAnnotColor`（0..7）。全部经
+    「链接真实 `settings.cpp` 的黑盒程序」哨兵值往返 + 越界钳制实测 13 项全过
+    （临时工程放 `.build-check/`，验证完即删，勿入库）。
+  - **踩坑：文件改写工具的 mtime 可能不更新**，MSBuild 的增量判定会因此**静默跳过**
+    被改过的源文件，表现为「改了代码、编译成功、行为没变」。本批次被它骗了三次
+    （标注层诊断日志始终不进日志）。改完源文件若行为不变，先 `/t:Rebuild` 或核对
+    `x64/Release/*.obj` 的 mtime 是否比源文件新。
+- 2026-11-30 P1 批次：分段录制 / 双音轨 / GOP / 悬浮控制条 / 多屏框选 / 选区锁定
+  （Release|x64 构建通过）：
+  - **选区锁定（缺陷修复）**：标注或打码把结果烧进帧缓冲后，选区四角手柄与内部平移
+    必须冻结——原先拖一下手柄，标注图形仍绑在旧选区上，用户看到的是「刚画好的图全没了」。
+    实现：`SnipCtx::lockSelection`，`HitGrip`/`ResizeSelection`/方向键微调/选区外重开框选
+    四个入口全部拒绝；`Compose` 不画手柄；标注完成与打码「保留」两处置位；
+    顶部提示换成 `kHintTextLocked` 并给出 `U` 键解锁出口（解锁即丢弃编辑，属用户显式选择）。
+    **注意**：解锁只清标志，不还原像素（还原走 `DropAnnotation` 的既有路径）。
+  - **分段录制**（main.cpp）：`g_segIndex/g_segPattern/g_segPaths/g_segStartTick`，
+    到点（`segmentMin`）或 `IsSrcSizeBroken()` 时调 `BeginSegmentRotation`：工作线程先
+    `g_rec.Stop()`（Finalize 旧片，可能阻塞数秒）再 `OpenRecorderSegment` 建新片，主循环
+    `PollSegmentRotation` 收尾（换 `baseTime`、记账、Toast）。切换期间 `g_rotating` 置位，
+    视频/音频回调直接丢样本——**不能只靠 `g_st.recording`**，否则界面与悬浮条会闪。
+    分片文件名在模板后追加 `_2`/`_3`（`SegmentPattern`），不复用 `{n}`（那是同名去重序号）。
+    新片 `baseTime = MFGetSystemTime()`，在途样本算出负数——写入侧**必须丢弃负数而不是
+    钳到 0**，否则新文件开头会堆一坨重复样本（`WriteVideoFrame`/`WriteAudio` 调用点均按此改）。
+    停止时若正在切分片，先 join 再 `StopAudio`；退出清理也要 join `g_rotThread`。
+  - **双音轨**（`Recorder::Init` 的 `dualAudio`）：两路都开且用户开启时各写一条 AAC 音轨
+    （音轨 2 = 系统声音、音轨 3 = 麦克风），`WriteAudio(..., track)` 按轨写入，每条轨各自
+    维护时间戳单调化。**建流失败会内部回退单音轨**（`HasDualAudio()` 返回实际值），
+    故调用方必须按实际值决定路由，否则麦克风数据会被静默丢弃。混音器输出签名固定写 track 0。
+  - **关键帧间隔**：`MF_MT_MAX_KEYFRAME_SPACING`（UINT32 = fps × gopSec，钳 1..10）只设在
+    视频**输出**媒体类型上；`AddStream` 不认时删属性重试一次并记 WARN。
+  - **悬浮控制条**（新增 `src/ui/overlay_bar.h/.cpp`）：独立置顶无激活窗口，GDI 双缓冲自绘，
+    `ImmAssociateContext(hwnd, nullptr)` + 吞 `WM_IME_*`（同其它置顶窗口）。只显示与命中，
+    点击经 `OverlayAction` 回调转成 `wantPause/wantResume/wantStopRecord`，与界面按钮同一条路。
+    麦克风静音（`AppState::micMuted`）用**等长全零块**替换该路而不是丢块：丢块会在音轨上留空洞。
+  - **多屏框选**（`snipping.cpp`）：进入框选时先合成一张虚拟屏底图（主显示器用调用方冻结帧，
+    其余屏 `BitBlt` 桌面快照），`monX/monY/monW/monH` 与帧尺寸随之变成虚拟屏，坐标映射
+    退化为恒等，`RebuildDim`/放大镜/打码全部无需改。**区域录制（`actionBar=false`）返回前
+    必须把选区换算回主显示器帧坐标**（跨屏则夹回主屏并记 WARN），否则 `Recorder` 会裁错区域。
+    **截图流程的跨屏选区必须在这里现裁一张**并按 `annotated = true` 返回：调用方看到
+    `annotated` 就直接用 `edited`，否则按 `px` 从它手里的主显示器帧裁剪——虚拟屏坐标它裁不出来。
+    三个实现细节：`GetDIBits` 前必须先把位图从 DC 解选（否则取不到像素）；合成结果的 alpha
+    字节要强制置 255（BI_RGB 不保证，为 0 时存 PNG 整张透明）；标注裁剪要用 `c.srcFrame`
+    而不是调用方传进来的 `frame`，否则多屏下是「虚拟屏坐标 + 主屏底图」。
+  - **尺寸变化切分片必须用新尺寸**（`Recorder::BrokenSourceSize`）：`IsSrcSizeBroken()`
+    只说明「变了」，不给出变成了多少。若照 `SourceSize()` 的旧尺寸重建编码器，新片写第一帧
+    就又会判一次尺寸不符，陷入无限切分片。故 `WriteVideoFrame` 检测到变化时把新尺寸存进
+    `brokenW_/brokenH_`，切分片用它；同时置 `g_segNoCrop`——旧的分区裁剪矩形对新尺寸已失效，
+    这一片改录整帧（比把裁剪区夹成窄条更可预期）。
+  - **空音轨要补静音**（`g_dualFillTrack`）：编码器建了两条音轨但其中一路采集没启动起来时，
+    那条轨会一帧数据都没有，MF 对「建了流却零样本」的收尾不保证。让在写的那一路顺带
+    补等长静音块（`track = g_dualFillTrack`）。分片切换后要重查 `HasDualAudio()`：新片回退
+    单音轨时必须把路由从 `Dual` 改回 `Mix`，否则麦克风的 track 1 写入被静默丢弃。
+  - **静音状态单一真源**：`AppState::micMuted`（原子，音频线程读）。悬浮条按钮与录屏页按钮
+    都只置 `wantMicMuteToggle`，由主循环改状态并 Toast——与暂停/停止同一条路，避免两处各写一份。
+    **双音轨下静音必须写 track 1**：写成 track 0 会把静音串进系统声音那条轨。
+  - **配置新增四键**：`gopSec`（1..10，钳制）/ `dualAudio` / `segmentMin`（0/10/30/60，
+    非法值按 0）/ `showOverlayBar`。录屏页新增对应四项控件（另有录制中的麦克风静音按钮）。
+
+- 2026-11-30 P0 批次：崩溃转储 / 截图异步保存 / 标注文字与序号 / 打码 / 贴图 /
+  暂停热键 / 更新包 SHA-256（Release|x64 构建通过）：
+  - **崩溃转储**（新增 `src/core/crash.h/.cpp`）：`SetUnhandledExceptionFilter` 写
+    `log/crash_yyyyMMdd_HHmmss.dmp`（`MiniDumpWithDataSegs|MiniDumpWithThreadInfo`）+ 同名 .txt
+    （异常码/地址/模块基址/PID/TID/系统版本）。处理器内**只允许栈缓冲与不分配内存的 Win32 调用**：
+    不 new、不拼 `std::wstring`、不加锁、不调 `LOG_*`（日志锁与堆在崩溃时刻都可能是坏的），
+    模块基址取链接器符号 `__ImageBase` 而不是 `GetModuleHandleW`（后者要拿加载器锁，
+    崩溃很可能正发生在持锁时）。入口 `wWinMain` 在 `LogInit` 前安装。
+    `TakeCrashReport` 启动时取最新未提示的转储并加 `seen_` 前缀（不加前缀会每次启动重复提示），
+    `CleanupCrashDumps(10)` 按文件名时间戳轮转。链接新增 `dbghelp.lib`。
+  - **截图异步保存**（main.cpp `BeginShotSave`/`PollShotSave`）：只把 `SaveImage` 放进工作线程，
+    剪贴板/Toast/历史留在主线程（剪贴板必须在有消息队列的 UI 线程操作）。
+    **工作线程持有自己的像素副本**——`DoShot` 的 img 随后会被 move 进 `g_st.lastShot`，
+    直接引用会读到已被搬空的缓冲。失败时要把受理阶段写下的 `g_st.shotPath` 撤回。
+  - **标注文字/序号**（`annotate.cpp`）：`AnnotateText`/`AnnotateNumber` 追加在枚举末尾。
+    文字工具需要输入法，而标注窗口平时必须 `ImmAssociateContext(hwnd, nullptr)`（防第三方输入法
+    在 TSF 侧崩溃），故**只在输入态期间临时接回**，退出立刻解绑；中文只能从
+    `WM_IME_COMPOSITION` 的 `GCS_RESULTSTR` 取，只处理 `WM_CHAR` 收不到。输入态下
+    Enter/Esc/Backspace 必须先于「完成标注/取消标注」分支截获，Esc 兜底定时器也要跳过。
+    序号由「当前 ops 里同类型图形数 + 1」推导，不用独立计数器，撤销后编号才正确。
+  - **打码**（`snipping.cpp`）：快捷操作栏新增「打码」，进入就地打码模式（不关遮罩），
+    拖矩形即按块取平均色像素化；每块存该矩形的原始像素用于撤销，模式结束即释放缓冲。
+    帧像素改写后要同步 `c.edited` 并把矩形并进 `annotFrameRect`，否则拖动选区还原时
+    会出现「遮罩上有马赛克、输出却是干净的」。
+  - **贴图**（新增 `src/ui/pin_window.h/.cpp`）：无边框置顶小窗，`WM_NCHITTEST` 把客户区
+    当作标题栏直接走系统拖动；双击/右键/Esc 关闭，滚轮缩放。同样解绑 IMM 并吞掉 `WM_IME_*`。
+    退出时 `CloseAllPinWindows()`（贴图窗口不归主窗口所有）。
+  - **暂停热键**：`HK_PAUSE_ID` + `hotkeyPause`（默认 `Ctrl+Alt+P`）。`HotkeyManager::Apply`
+    与设置页热键表都改成按数量循环（原写死 3 项），新增热键只需加一个枚举值与一行文案。
+  - **更新包 SHA-256**（`update.cpp`）：BCrypt 流式算本地文件哈希，与 Release 里
+    `<产物名>.sha256` 附件比对；附件缺失时只记 WARN 并继续（向后兼容），
+    日志文案区分「已核对」与「未核对」，**不得再宣称已验证来源**。
+  - **文档口径**：README/CHANGELOG 里「下载后校验 SHA-256」从承诺变成了实际行为；
+    仍需如实告知 exe 无代码签名。
+
+- 2026-11-30 关闭主界面不再弹托盘气泡（Release|x64 构建通过）：
+  用户反馈每次点关闭按钮收进托盘都会弹出「Capture 仍在后台运行」提示，觉得多余。
+  已删除 `WM_CLOSE` 里的 `TrayIcon::Notify` 调用与只为它存在的 `g_trayHintShown` 标志，
+  `TrayIcon::Notify` 本身保留（其它通知仍可用）；收进托盘的行为、托盘图标与菜单均不变。
 - 2026-11-29 截图的去向改由快捷操作栏按钮决定（v2.0.0；Release|x64 构建通过；
   配置迁移另用链接真实 `settings.cpp` 的黑盒程序实测 21 项全过）：
   - **不兼容变更**：删除截屏页的 `shotSaveFile` / `shotCopyClip` / `shotActionBar`
