@@ -23,6 +23,7 @@
 #include "recorder/recorder.h"
 #include "audio/audio.h"
 #include "audio/mixer.h"
+#include "audio/audio_fx.h"
 #include "screenshot/screenshot.h"
 #include "screenshot/snipping.h"
 #include "screenshot/annotate.h"
@@ -34,9 +35,14 @@
 #include "core/trayicon.h"
 #include "core/appicon.h"
 #include "core/update.h"
+#include "core/crash.h"
+#include "core/cli.h"
 #include "core/share.h"
 #include "ocr/ocr.h"
 #include "ui/ocr_window.h"
+#include "ui/pin_window.h"
+#include "ui/overlay_bar.h"
+#include "ui/live_annot.h"
 #include "ui/ui_app.h"
 #include "ui/ui_theme.h"
 
@@ -69,6 +75,7 @@ static Recorder    g_rec;
 static AudioCapture g_sysAudio;   // 系统声音（扬声器回放 Loopback）
 static AudioCapture g_micAudio;   // 麦克风（录音设备采集）
 static AudioMixer  g_mixer;       // 两路同时开启时把两路合成一条 48kHz 立体声流
+static AudioFx     g_micFx;       // 麦克风增强链：降噪 / AGC / 回声抑制（只处理麦克风）
 static TrayIcon    g_tray;
 static HotkeyManager g_hotkey;
 static UiApp       g_ui;
@@ -91,9 +98,9 @@ enum class RecPhase
 };
 
 static ULONGLONG g_lastPreviewTick = 0;   // 预览节流
+static ULONGLONG g_overlayPreviewUntil = 0;  // 空闲预览悬浮控制条的到期时刻
 static int       g_recSeq = 0;            // 同名文件序号
 static int       g_shotSeq = 0;
-static bool      g_trayHintShown = false;  // 首次最小化到托盘时给气泡提示
 static bool      g_quitPending = false;    // 录制中请求退出：等录制收尾后再销毁窗口
 static bool      g_deviceLost = false;     // GPU 设备已丢失：保存已录内容后退出
 static ShotPhase g_shotPhase = ShotPhase::None;
@@ -106,6 +113,24 @@ static std::thread     g_saveThread;
 static bool            g_saveLaunched = false;  // 本轮 saving 是否已起线程
 static std::atomic<bool> g_saveDone { false };
 static std::wstring    g_lastRecPath;           // 本次录制文件（保存完成提示/历史/录后动作用）
+// 截图异步保存：GIF 量化大图在弱 CPU 上可达十几秒，同步写盘会让界面整段卡死
+// （AGENTS.md 里「截完屏没反应」的头号嫌疑）。工作线程只做 SaveImage；
+// 剪贴板与提示回到主线程做——剪贴板必须在有消息队列的 UI 线程上操作
+struct ShotSaveJob
+{
+    std::thread       th;
+    std::atomic<bool> done { false };
+    bool              running  = false;   // 仅主线程读写
+    bool              ok       = false;   // 工作线程写，主线程 join 后读
+    // 工作线程独占的像素副本：DoShot 的 img 随后会被 move 进 g_st.lastShot，
+    // 直接引用它会让工作线程读到已被搬空的缓冲，故这里持有自己的副本
+    ImageBGRA         img;
+    std::wstring      path;
+    int               fmt      = 0;
+    bool              wantCopy = false;   // 保存成功后是否顺手进剪贴板（shotAutoCopy）
+};
+static ShotSaveJob g_shotSave;
+
 // 麦克风试音（空闲时）：打开设备 5 秒采电平，不写文件
 static bool      g_micTestActive = false;
 static ULONGLONG g_micTestUntil = 0;
@@ -117,16 +142,43 @@ static long long g_recRegionMark = 0;    // 隐藏时的帧计数，用于判断
 static ULONGLONG g_recRegionHideTick = 0; // 隐藏主窗口的时刻
 static bool g_recRegionRestoreWin = false; // 框选结束后是否需要恢复主窗口
 
+// ---- 分段录制 ----
+// 到点（或画面尺寸变化）时结束当前分片、按同一模板开下一片。
+// 每片都是独立可播的 MP4：崩溃/断电最多损失当前这一片，长录制也不会因为
+// 一个损坏的索引丢掉整段。分片文件名在模板后追加 _2、_3…（第一片不带后缀）
+static int         g_segIndex     = 0;      // 当前分片序号（1 起）
+static ULONGLONG   g_segStartTick = 0;      // 当前分片开始时刻
+// 本分片内的累计暂停时长：分片到点判据要扣掉它。不能用全局 pausedMsTotal——
+// 那是跨分片累计的，切片后会把上一片的暂停时长一起多扣，分片反而变长
+static long long   g_segPausedMs  = 0;
+static std::wstring g_segPattern;           // 本轮录制的文件名模板（不含分片后缀）
+static std::vector<std::wstring> g_segPaths; // 本轮已写出的分片（按顺序）
+// 正在切分片：写入回调在此期间丢弃样本。不用 g_st.recording 表达，
+// 否则界面与悬浮条会在每次切分时闪一下「未在录制」
+static std::atomic<bool> g_rotating { false };
+// 麦克风静音（悬浮条按钮 / 热键切换）：采集线程据此把该路替换成静音，
+// 而不是直接丢块——丢块会在音轨上留下空洞，播放器会一路追不上
+// 麦克风静音状态放在 AppState 里（录屏页按钮与悬浮条都要读写它）
+// 本次录制的两路音频可用性（切分片重建编码器时要沿用同一路由）
+static bool g_recSysOk = false;
+static bool g_recMicOk = false;
+// 双音轨下某一路采集启动失败时，那条音轨会一帧数据都没有。
+// MF 对「建了流却零样本」的音轨并不保证 Finalize 正常，故由另一路写入时
+// 顺带给它补等长静音块（值为该轨索引，-1 = 不需要补）
+static std::atomic<int> g_dualFillTrack { -1 };
+
 // ---------------------------------------------------------------------------
 // 捕获 / 音频回调（WGC 工作线程 / 音频采集线程）
 // ---------------------------------------------------------------------------
 static void OnCaptureFrame(ID3D11Texture2D* tex, long long ts100ns)
 {
     g_st.frameCount++;
-    if (g_st.recording && !g_st.paused)
+    if (g_st.recording && !g_st.paused && !g_rotating.load())
     {
-        long long t = ts100ns - g_st.baseTime;
-        g_rec.WriteVideoFrame(tex, t > 0 ? t : 0);
+        const long long t = ts100ns - g_st.baseTime;
+        // 与音频同理：切分片时在途的帧算出负数，直接丢，不要钳到 0
+        if (t > 0)
+            g_rec.WriteVideoFrame(tex, t);
     }
 }
 
@@ -137,35 +189,106 @@ enum class AudioRoute
     Off,        // 无音频
     SysDirect,  // 仅系统声音，直通
     MicDirect,  // 仅麦克风，直通
-    Mix         // 两路混音
+    Mix,        // 两路混音（写一条音轨）
+    Dual        // 两路各写一条音轨（MP4 双音轨，后期可单独调音量）
 };
 
 static std::atomic<int> g_route { (int)AudioRoute::Off };
 
-static void WriteAudioToRecorder(const BYTE* data, UINT32 bytes, long long ts100ns)
+static void WriteAudioToRecorder(const BYTE* data, UINT32 bytes, long long ts100ns,
+                                 int track = 0)
 {
-    if (!g_st.recording || g_st.paused)
+    if (!g_st.recording || g_st.paused || g_rotating.load())
         return;
     const long long t = ts100ns - g_st.baseTime;
-    g_rec.WriteAudio(data, bytes, t > 0 ? t : 0);
+    // t <= 0 一律丢弃（而不是钳到 0）：分片切换会把时间基准前移，
+    // 切换瞬间在途的块算出来是负数，钳到 0 会在新文件开头堆一坨重复样本
+    if (t <= 0)
+        return;
+    g_rec.WriteAudio(data, bytes, t, track);
+    // 空音轨补静音：只在该轨确实没数据时发生（见 g_dualFillTrack 的注释）
+    const int fill = g_dualFillTrack.load();
+    if (fill >= 0 && fill != track)
+    {
+        static thread_local std::vector<BYTE> silent;
+        if (silent.size() < bytes)
+            silent.resize(bytes, 0);
+        else
+            memset(silent.data(), 0, bytes);
+        g_rec.WriteAudio(silent.data(), bytes, t, fill);
+    }
+}
+
+// 混音器的输出签名没有 track 参数（混音结果固定写第一条音轨）
+static void WriteMixedAudioToRecorder(const BYTE* data, UINT32 bytes, long long ts100ns)
+{
+    WriteAudioToRecorder(data, bytes, ts100ns, 0);
+}
+
+// 把一路数据替换成全零（麦克风静音用）：保留块长度与时间戳，
+// 音轨时间轴因此保持连续，只是内容变成静音。
+// channel >= 0 走混音器（混音路由）；channel < 0 直写编码器，此时必须显式给出
+// 目标音轨 track——双音轨下麦克风是 track 1，写错成 0 会把静音混进系统声音那条轨
+static void PushMuted(int channel, int track, const BYTE* data, UINT32 bytes,
+                      long long ts100ns)
+{
+    static thread_local std::vector<BYTE> zeros;
+    if (zeros.size() < bytes)
+        zeros.resize(bytes, 0);
+    else
+        memset(zeros.data(), 0, bytes);
+    if (channel < 0)
+        WriteAudioToRecorder(zeros.data(), bytes, ts100ns, track);
+    else
+        g_mixer.Push(channel, zeros.data(), bytes, ts100ns);
 }
 
 static void OnSysAudioData(const BYTE* data, UINT32 bytes, long long ts100ns)
 {
+    // 系统声音只作为回声抑制的侧链参考（能量快照），不参与加工
+    if (g_cfg.micEchoSuppress)
+        g_micFx.PushSystemRef(data, bytes);
     switch ((AudioRoute)g_route.load())
     {
     case AudioRoute::Mix:       g_mixer.Push(0, data, bytes, ts100ns); break;
-    case AudioRoute::SysDirect: WriteAudioToRecorder(data, bytes, ts100ns); break;
+    case AudioRoute::SysDirect: WriteAudioToRecorder(data, bytes, ts100ns, 0); break;
+    case AudioRoute::Dual:      WriteAudioToRecorder(data, bytes, ts100ns, 0); break;
     default: break;
     }
 }
 
 static void OnMicAudioData(const BYTE* data, UINT32 bytes, long long ts100ns)
 {
+    const bool muted = g_st.micMuted.load();
+    if (muted)
+    {
+        // 静音：把这一块替换成等长全零再走原路由。不能直接丢块——
+        // 丢块会在音轨上留空洞，播放器会一路追不上（见 PushMuted 的注释）
+        switch ((AudioRoute)g_route.load())
+        {
+        case AudioRoute::Mix:      PushMuted(1, 0, data, bytes, ts100ns); break;
+        case AudioRoute::MicDirect: PushMuted(-1, 0, data, bytes, ts100ns); break;
+        case AudioRoute::Dual:      PushMuted(-1, 1, data, bytes, ts100ns); break;
+        default: break;
+        }
+        return;
+    }
+
+    // 增强链：原地处理（不改变字节数与时间戳）。缓冲区是采集线程自己的，
+    // 可原地改写；混音/直写都在其后进行，故静音判断必须排在处理之前，
+    // 否则静音块会被 AGC 重新放大成噪声
+    if (g_cfg.micAgc || g_cfg.micDenoise || g_cfg.micEchoSuppress)
+        g_micFx.ProcessMic(const_cast<BYTE*>(data), bytes);
+
+    // 音画偏移：正数 = 音频延后（USB 麦克风常见固定延迟）。只改写入时间戳，
+    // 不动采集时间轴——两条轨各自单调递增，偏移是常量不会造成倒退
+    const long long ts = ts100ns + (long long)g_cfg.audioOffsetMs * 10000LL;
+
     switch ((AudioRoute)g_route.load())
     {
-    case AudioRoute::Mix:       g_mixer.Push(1, data, bytes, ts100ns); break;
-    case AudioRoute::MicDirect: WriteAudioToRecorder(data, bytes, ts100ns); break;
+    case AudioRoute::Mix:      g_mixer.Push(1, data, bytes, ts); break;
+    case AudioRoute::MicDirect: WriteAudioToRecorder(data, bytes, ts, 0); break;
+    case AudioRoute::Dual:      WriteAudioToRecorder(data, bytes, ts, 1); break;
     default: break;
     }
 }
@@ -177,6 +300,7 @@ static void StopAudio()
     g_micAudio.Stop();
     g_route = (int)AudioRoute::Off;
     g_mixer.Reset();
+    g_micFx.Reset();   // 增强链状态跟着一次录制一起复位
 }
 
 // ---------------------------------------------------------------------------
@@ -363,6 +487,97 @@ static bool PromptShotSavePath(std::wstring& path, int& format)
     return true;
 }
 
+// ---------------------------------------------------------------------------
+// 截图异步保存
+// 只把「编码写盘」放进工作线程（这是唯一会卡住 UI 的部分）；剪贴板、Toast、
+// 缩略图、历史都留在主线程的 PollShotSave 里做——剪贴板要求在带消息队列的
+// UI 线程操作，工作线程上 OpenClipboard 会被别的进程抢失败。
+// ---------------------------------------------------------------------------
+
+// 启动一次异步保存。path 已由调用方算好（含格式扩展名）。
+// 返回 false = 线程创建失败，调用方应退回同步保存
+static bool BeginShotSave(const ImageBGRA& img, const std::wstring& path, int fmt,
+                          bool copyAfterSave)
+{
+    if (g_shotSave.running)
+        return false;   // 上一次还没收尾（正常流程下不会，PollShotSave 会先收）
+
+    g_shotSave.img      = img;      // 拷贝一份给工作线程独占（见 ShotSaveJob 注释）
+    g_shotSave.path     = path;
+    g_shotSave.fmt      = fmt;
+    g_shotSave.wantCopy = copyAfterSave;
+    g_shotSave.ok       = false;
+    g_shotSave.done.store(false);
+    try
+    {
+        g_shotSave.th = std::thread([]() {
+            g_shotSave.ok = SaveImage(g_shotSave.path, g_shotSave.img, g_shotSave.fmt);
+            g_shotSave.done.store(true);
+        });
+    }
+    catch (...)
+    {
+        // std::thread 构造失败（资源耗尽）会抛 std::system_error，不接住就整个进程 terminate
+        LOG_ERR(L"截图保存线程创建失败, 退回同步保存");
+        g_shotSave.th = std::thread();
+        return false;
+    }
+    g_shotSave.running = true;
+    return true;
+}
+
+// 主循环每帧调用：保存线程完成时收尾（提示 / 自动复制 / 历史）
+static void PollShotSave()
+{
+    if (!g_shotSave.running || !g_shotSave.done.load())
+        return;
+
+    if (g_shotSave.th.joinable())
+        g_shotSave.th.join();
+    g_shotSave.running = false;
+
+    const bool ok = g_shotSave.ok;
+    const std::wstring path = g_shotSave.path;
+    const int  fmt      = g_shotSave.fmt;
+    const bool wantCopy = g_shotSave.wantCopy;
+    g_shotSave.path.clear();
+
+    // 复制用工作线程那份像素副本（就是刚写盘的那张）：保存期间用户可能已经截了
+    // 下一张，g_st.lastShot 已经被换掉，用它复制会得到「文件是旧的、剪贴板是新的」
+    ImageBGRA savedImg = std::move(g_shotSave.img);
+
+    const std::wstring fmtName = Utf8ToWide(ShotFormatShortName(fmt));
+    if (!ok)
+    {
+        // errPopup 是 UTF-8 的 std::string（与 ImGui 文本一致），不要走 Utf8ToWide
+        g_st.errPopup = std::string("保存 ") + ShotFormatShortName(fmt) +
+                        " 失败，请检查目录权限";
+        // DoShot 在受理时就写下了 shotPath（异步期间界面要能显示目标文件），
+        // 失败时必须撤回，否则「最近截图」里会留一条并不存在的路径
+        g_st.shotPath.clear();
+        LOG_ERR(L"截图保存失败: %s", path.c_str());
+        return;
+    }
+
+    // 剪贴板内容必须与刚写盘的那张图一致：保存期间用户可能已经截了下一张，
+    // 此时 g_st.lastShot 已经被换掉，用它复制会得到「文件是旧的、剪贴板是新的」
+    bool copied = false;
+    if (wantCopy)
+        copied = CopyToClipboard(savedImg);
+
+    g_st.shotPath = path;
+    PushRecent(g_st.recentShots, path);
+    g_st.shotCopied = copied;
+
+    if (copied)
+        g_st.SetToast(L"已保存 " + fmtName + L" 并复制到剪贴板");
+    else
+        g_st.SetToast(L"已保存 " + fmtName + L": " + EllipsizePath(path, 40));
+
+    LOG_INFO(L"截图保存完成: %s (格式=%hs, 剪贴板=%d)",
+             path.c_str(), ShotFormatShortName(fmt), copied ? 1 : 0);
+}
+
 // 真正执行：抓帧 -> 框选（含快捷操作栏与标注）-> 按所选动作输出
 static void DoShot()
 {
@@ -425,6 +640,7 @@ static void DoShot()
         fmt = ShotFormatPng;
 
     bool saved = false, copied = false, saveFailed = false;
+    bool savePending = false;   // 已交给工作线程写盘，结果由 PollShotSave 收尾
     std::wstring path;
 
     // ---- 保存类动作：写盘，再按「保存后自动复制」开关决定是否顺手进剪贴板 ----
@@ -442,7 +658,15 @@ static void DoShot()
             return;
         }
 
-        if (SaveImage(path, img, fmt))
+        // 写盘扔工作线程：GIF 量化大图在弱 CPU 上可达十几秒，同步做会让界面
+        // 整段无响应（「截完屏没反应」）。结果、Toast 与自动复制由 PollShotSave 收尾
+        savePending = BeginShotSave(img, path, fmt, g_cfg.shotAutoCopy);
+        if (savePending)
+        {
+            saved = true;              // 视为已受理，真正的成败稍后判定
+            g_st.shotPath = path;
+        }
+        else if (SaveImage(path, img, fmt))   // 线程创建失败：退回同步保存
         {
             saved = true;
             g_st.shotPath = path;
@@ -455,12 +679,11 @@ static void DoShot()
     }
 
     // 复制：点「复制」「分享」时必须复制（功能本身以剪贴板为载体）；
-    // 保存类动作只在「保存后自动复制到剪贴板」开关打开时复制
-    const bool wantCopy = action == SnipAction::Copy ||
-                          action == SnipAction::ShareWeChat ||
-                          action == SnipAction::ShareQQ ||
-                          (saved && g_cfg.shotAutoCopy);
-    if (wantCopy)
+    // 保存类动作不在这里复制——异步保存完成后由 PollShotSave 按开关处理
+    const bool wantCopyNow = action == SnipAction::Copy ||
+                             action == SnipAction::ShareWeChat ||
+                             action == SnipAction::ShareQQ;
+    if (wantCopyNow)
         copied = CopyToClipboard(img);
 
     // errPopup 是 UTF-8 的 std::string（与 ImGui 文本一致），不要走 Utf8ToWide
@@ -489,7 +712,12 @@ static void DoShot()
     }
     else if (action == SnipAction::Save || action == SnipAction::SaveAs)
     {
-        if (saveFailed)
+        if (savePending)
+        {
+            // 保存线程在跑：先给可见反馈，最终结果由 PollShotSave 用 Toast/弹窗补上
+            g_st.SetToast(L"正在保存 " + fmtName + L"…");
+        }
+        else if (saveFailed)
         {
             g_st.errPopup = saveError;
         }
@@ -501,6 +729,14 @@ static void DoShot()
         {
             g_st.SetToast(L"已保存 " + fmtName + L": " + EllipsizePath(g_st.shotPath, 40));
         }
+    }
+    else if (action == SnipAction::Pin)
+    {
+        // 贴图：把选区做成一个置顶小窗浮在桌面上（不落盘、不动剪贴板）
+        if (CreatePinWindow(GetModuleHandleW(nullptr), g_st.lastShot))
+            g_st.SetToast(L"已贴图到桌面（滚轮缩放，双击关闭）");
+        else
+            g_st.errPopup = "创建贴图窗口失败，请查看日志";
     }
     else if (action == SnipAction::Ocr)
     {
@@ -651,6 +887,244 @@ static void AdvanceRegionPhase()
 }
 
 // ---------------------------------------------------------------------------
+// 分段录制：把「打开一个分片」与「到点/尺寸变化时切下一片」抽出来，
+// 让首片与后续分片走完全同一条初始化路径（否则两边的参数很容易悄悄跑偏）
+// ---------------------------------------------------------------------------
+
+// 按当前设置与画面源尺寸算出实际编码尺寸（分辨率档位 / 区域裁剪）
+// 尺寸变化导致的切分片：旧的分区裁剪矩形是按旧画面算的，对新尺寸已无意义，
+// 这一片改为录整帧（比把裁剪区夹成一个窄条更可预期）
+static bool g_segNoCrop = false;
+
+static void ComputeRecordSize(UINT srcW, UINT srcH, UINT& recW, UINT& recH)
+{
+    RecordOutputSize(srcW, srcH, g_cfg.recResolution, recW, recH);
+    if (recW == 0 || recH == 0)
+    {
+        recW = srcW & ~1u;
+        recH = srcH & ~1u;
+    }
+    if (g_recCropValid && !g_segNoCrop)
+    {
+        // 区域录制按裁剪区原分辨率录，忽略分辨率档位（与 Recorder::Init 同源）
+        recW = ((UINT)(g_recCrop.right - g_recCrop.left)) & ~1u;
+        recH = ((UINT)(g_recCrop.bottom - g_recCrop.top)) & ~1u;
+        if (recW < 2) recW = 2;
+        if (recH < 2) recH = 2;
+    }
+}
+
+// 打开（或重新打开）编码器写一个分片。双音轨只在两路都真的可用时才请求，
+// Recorder 内部若建不起来会自动回退单音轨，调用方用 HasDualAudio() 取实际值
+static bool OpenRecorderSegment(const std::wstring& path, UINT srcW, UINT srcH,
+                                UINT recW, UINT recH, int bitrate, bool withAudio,
+                                std::wstring& err)
+{
+    const bool wantDual = g_cfg.dualAudio && g_recSysOk && g_recMicOk;
+    // 编码格式：所选格式在本机没有可用编码器时回退 H.264 并记一条日志，
+    // 不能直接失败——用户换机器后不该因为旧配置里的 HEVC 而完全录不了
+    int codec = g_cfg.videoCodec;
+    if (codec < 0 || codec >= RecCodecCount)
+        codec = RecCodecH264;
+    for (int attempt = 0; attempt < 2; ++attempt)
+    {
+        std::wstring initErr;
+        const bool ok = g_rec.Init(g_gfx.Device(), path.c_str(), srcW, srcH, recW, recH,
+                                   (UINT)g_cfg.fps, (UINT)bitrate, withAudio,
+                                   g_cfg.hwEncode, g_cfg.audioBitrate, initErr,
+                                   (g_recCropValid && !g_segNoCrop) ? &g_recCrop : nullptr,
+                                   g_cfg.gopSec, wantDual, codec, g_cfg.fragmentedMp4);
+        if (ok)
+        {
+            err.clear();
+            return true;
+        }
+        if (codec == RecCodecH264)
+        {
+            err = initErr;
+            return false;
+        }
+        // 非 H.264 失败：回退一次 H.264（只回退一次，避免来回重试）
+        LOG_WARN(L"编码格式 %d 初始化失败(%s), 回退 H.264", codec, initErr.c_str());
+        g_st.SetToast(L"所选编码格式不可用，本次录制已回退 H.264");
+        codec = RecCodecH264;
+    }
+    err = L"编码器初始化失败";
+    return false;
+}
+
+// 第 index 片（1 起）的文件名模板：第一片用原模板，之后追加 _2、_3…
+// 追加在模板末尾而不是替换 {n}：{n} 是「同名去重序号」，语义不同，
+// 混用会让用户看到 录制_x_001_2.mp4 这种两层序号
+static std::wstring SegmentPattern(int index)
+{
+    if (index <= 1)
+        return g_segPattern;
+    wchar_t suffix[24];
+    swprintf_s(suffix, L"_%d", index);
+    return g_segPattern + suffix;
+}
+
+// 切换分片的工作线程：Finalize 旧片 + 初始化新片都可能阻塞数秒（编码器 flush），
+// 放在 UI 线程会整段卡死，故与停止录制同样丢到后台线程，主循环轮询收尾
+static std::thread     g_rotThread;
+static std::atomic<bool> g_rotateDone { false };
+static bool            g_rotateOk = false;          // 工作线程写，join 后读
+static std::wstring    g_rotatePath;                // 新分片路径
+static std::wstring    g_rotateErr;
+static UINT            g_rotateSrcW = 0, g_rotateSrcH = 0;
+
+// 启动一次切分片。srcW/srcH 为当前画面源尺寸（尺寸变化后传新值）
+static void BeginSegmentRotation(UINT srcW, UINT srcH)
+{
+    if (g_rotating.load() || !g_st.recording)
+        return;
+    // 先算好下一片的路径与尺寸：工作线程里不要碰 g_recSeq/g_cfg 这些主线程状态
+    const std::wstring pattern = SegmentPattern(g_segIndex + 1);
+    const std::wstring path = UniquePath(g_cfg.saveDir, pattern, L".mp4", g_recSeq);
+    UINT recW = 0, recH = 0;
+    ComputeRecordSize(srcW, srcH, recW, recH);
+    const int bitrate = ResolveRecordBitrateMbps(g_cfg, recW, recH);
+    const bool withAudio = g_recSysOk || g_recMicOk;
+
+    g_rotateSrcW  = srcW;
+    g_rotateSrcH  = srcH;
+    g_rotatePath  = path;
+    g_rotateErr.clear();
+    g_rotateOk    = false;
+    g_rotateDone.store(false);
+    g_rotating = true;   // 写入回调从这里开始丢样本，避免两片之间串数据
+
+    try
+    {
+        g_rotThread = std::thread([path, srcW, srcH, recW, recH, bitrate, withAudio]() {
+            g_rec.Stop();   // Finalize 旧片（可能阻塞数秒）
+            std::wstring err;
+            g_rotateOk = OpenRecorderSegment(path, srcW, srcH, recW, recH,
+                                             bitrate, withAudio, err);
+            if (!g_rotateOk)
+                g_rotateErr = err;
+            g_rotateDone.store(true);
+        });
+    }
+    catch (...)
+    {
+        // 线程创建失败（资源耗尽）：退回同步切换，最多多冻几秒，不能整个进程 terminate
+        LOG_ERR(L"分段: 切换线程创建失败, 退回同步切换");
+        g_rec.Stop();
+        std::wstring err;
+        g_rotateOk = OpenRecorderSegment(path, srcW, srcH, recW, recH,
+                                         bitrate, withAudio, err);
+        if (!g_rotateOk)
+            g_rotateErr = err;
+        g_rotateDone.store(true);
+    }
+    LOG_INFO(L"分段: 开始切第 %d 片 -> %s (源 %ux%u)",
+             g_segIndex + 1, path.c_str(), srcW, srcH);
+}
+
+// 主循环轮询：切分片完成后的收尾（换基准时间、记账、提示）
+static void PollSegmentRotation()
+{
+    if (!g_rotating.load() || !g_rotateDone.load())
+        return;
+    if (g_rotThread.joinable())
+        g_rotThread.join();
+    g_rotateDone.store(false);
+
+    if (!g_rotateOk)
+    {
+        // 新片建不起来：不能再往旧片写（已 Finalize），只能走标准停止流程
+        g_rotating = false;
+        g_st.wantStopRecord = true;
+        g_st.errPopup = "切换录制分片失败，本次录制已停止：" + WideToUtf8Str(g_rotateErr);
+        LOG_ERR(L"分段: 第 %d 片初始化失败: %s", g_segIndex + 1, g_rotateErr.c_str());
+        return;
+    }
+
+    ++g_segIndex;
+    g_lastRecPath = g_rotatePath;
+    g_segPaths.push_back(g_rotatePath);
+    g_segStartTick = GetTickCount64();
+    g_segPausedMs = 0;   // 新分片的暂停累计从零开始（见 g_segPausedMs 注释）
+    // 新分片时间轴从零开始：baseTime 取「此刻」，在途样本算出负数会被丢弃
+    g_st.baseTime = MFGetSystemTime();
+    // 新分片可能没建出双音轨（编码器/驱动状态变了会回退单音轨）。此时必须把路由
+    // 切回混音，否则麦克风那条 track 1 会被 Recorder 静默丢弃——表现为「麦克风没了」
+    if ((AudioRoute)g_route.load() == AudioRoute::Dual && !g_rec.HasDualAudio())
+    {
+        g_mixer.Reset();
+        g_route = (int)AudioRoute::Mix;
+        LOG_WARN(L"分段: 新分片未能建立双音轨，已回退为混音单音轨");
+    }
+    g_rotating = false;
+    LOG_INFO(L"分段: 已切到第 %d 片 %s（共 %d 片）",
+             g_segIndex, g_rotatePath.c_str(), (int)g_segPaths.size());
+    g_st.SetToast(L"已开始第 " + std::to_wstring(g_segIndex) + L" 段录制");
+}
+
+// 悬浮控制条当前应显示的内容（录制计时扣掉暂停段，与界面同源）
+static OverlayState CurrentOverlayState()
+{
+    OverlayState s;
+    s.paused       = g_st.paused;
+    s.saving       = g_st.saving;
+    s.elapsedSec   = RecElapsedSec(g_st);
+    s.micAvailable = g_recMicOk;
+    s.micMuted     = g_st.micMuted.load();
+    return s;
+}
+
+// 悬浮条按钮回调：只改状态，真正的动作仍交给主循环的动作请求（与界面按钮同一条路）
+static void OnOverlayAction(OverlayAction act)
+{
+    switch (act)
+    {
+    case OverlayAction::Pause:  g_st.wantPause = true;  break;
+    case OverlayAction::Resume: g_st.wantResume = true; break;
+    case OverlayAction::Stop:   g_st.wantStopRecord = true; break;
+    case OverlayAction::ToggleMicMute:
+        if (!g_recMicOk)
+            break;
+        g_st.wantMicMuteToggle = true;   // 真正改状态在主循环，与录屏页按钮同一条路
+        break;
+    default:
+        break;
+    }
+    if (g_cfg.showOverlayBar)
+        OverlayBarShow(CurrentOverlayState());
+}
+
+// 实时标注层回调：样式持久化 + 退出处理。工具/颜色只在用户改动时写配置，
+// 退出动作只隐藏窗口（不清笔画：下次开启从头开始，但样式沿用）
+static void OnLiveAnnotAction(LiveAnnotAction act)
+{
+    switch (act)
+    {
+    case LiveAnnotAction::ToolChanged:
+    {
+        const LiveAnnotState s = LiveAnnotCurrent();
+        if (s.tool != (LiveAnnotTool)g_cfg.liveAnnotTool || s.color != g_cfg.liveAnnotColor)
+        {
+            g_cfg.liveAnnotTool  = (int)s.tool;
+            g_cfg.liveAnnotColor = s.color;
+            SaveSettings(g_cfg);
+        }
+        break;
+    }
+    case LiveAnnotAction::Clear:
+        break;   // 清理由 LiveAnnot 内部完成
+    case LiveAnnotAction::Exit:
+        LiveAnnotHide();
+        g_st.SetToast(L"实时标注已关闭");
+        LOG_INFO(L"实时标注: 用户退出");
+        break;
+    default:
+        break;
+    }
+}
+
+// ---------------------------------------------------------------------------
 // 录制控制（主循环线程调用）
 // ---------------------------------------------------------------------------
 static void StartRecording()
@@ -736,23 +1210,16 @@ static void StartRecording()
         }
     }
     const bool withAudio = sysOk || micOk;
+    // 记住两路可用性：切分片重建编码器时要沿用同一路由；双音轨也只在
+    // 两路都真的打开时才成立（只有一路时它本来就该是那条轨）
+    g_recSysOk = sysOk;
+    g_recMicOk = micOk;
 
     // 分辨率档位 -> 实际编码尺寸（等比缩放、只缩不放）；码率取手动值或按分辨率自动
     // 区域录制按裁剪区原分辨率录（忽略档位，Recorder::Init 内同样处理）
+    // 尺寸与码率推导与分段切换共用同一份实现（两处各写一套必然跑偏）
     UINT recW = 0, recH = 0;
-    RecordOutputSize(w, h, g_cfg.recResolution, recW, recH);
-    if (recW == 0 || recH == 0)
-    {
-        recW = w & ~1u;
-        recH = h & ~1u;
-    }
-    if (g_recCropValid)
-    {
-        recW = ((UINT)(g_recCrop.right - g_recCrop.left)) & ~1u;
-        recH = ((UINT)(g_recCrop.bottom - g_recCrop.top)) & ~1u;
-        if (recW < 2) recW = 2;
-        if (recH < 2) recH = 2;
-    }
+    ComputeRecordSize(w, h, recW, recH);
     const int bitrate = ResolveRecordBitrateMbps(g_cfg, recW, recH);
 
     // 磁盘预检：4K/48Mbps 一小时约 21GB，写爆盘只会得到 0 字节残文件。
@@ -792,13 +1259,23 @@ static void StartRecording()
         }
     }
 
-    std::wstring path = UniquePath(g_cfg.saveDir, g_cfg.recordPattern, L".mp4", g_recSeq);
+    // 分段录制：第一片用原始模板，之后每片在模板后追加 _2、_3…
+    g_segIndex = 1;
+    g_segPattern = g_cfg.recordPattern;
+    g_segPaths.clear();
+    g_st.micMuted = false;
+    // 静音按钮可用性：这里先按「不可用」清掉上一轮的残留，真正的值在音频采集流
+    // 启动之后（Start 也成功）才写入。此处绝不能写成无条件 false 覆盖探测结果，
+    // 那会让录屏页的静音按钮永久置灰（悬浮条读的是 g_recMicOk，不受影响）
+    g_st.audioMicOk = false;
+    g_dualFillTrack = -1;
+    g_segNoCrop = false;
+    g_rotating = false;
+
+    std::wstring path = UniquePath(g_cfg.saveDir, g_segPattern, L".mp4", g_recSeq);
     g_lastRecPath = path;
     std::wstring err;
-    if (!g_rec.Init(g_gfx.Device(), path.c_str(), w, h, recW, recH,
-                    (UINT)g_cfg.fps, (UINT)bitrate, withAudio,
-                    g_cfg.hwEncode, g_cfg.audioBitrate, err,
-                    g_recCropValid ? &g_recCrop : nullptr))
+    if (!OpenRecorderSegment(path, w, h, recW, recH, bitrate, withAudio, err))
     {
         StopAudio();
         LOG_ERR(L"开始录制失败: %s", err.c_str());
@@ -809,12 +1286,19 @@ static void StartRecording()
     g_st.baseTime = MFGetSystemTime();
     g_st.recordStartTick = GetTickCount64();
 
+    // 麦克风增强链：每次录制前复位滤波器/增益状态，并按设置开关
+    g_micFx.Configure(48000, 2);
+    g_micFx.SetEnabled(g_cfg.micAgc, g_cfg.micDenoise, g_cfg.micEchoSuppress);
+
     // 混音器：每次录制前复位时间轴；界面百分比换成线性增益系数
     g_mixer.Reset();
     g_mixer.SetChannels(sysOk, micOk);
     g_mixer.Configure((float)g_cfg.sysVolume / 100.0f, (float)g_cfg.micVolume / 100.0f);
-    g_mixer.SetOutput(WriteAudioToRecorder);
+    // 混音结果固定写第一条音轨（双音轨模式下两路各自直写，不走混音器）
+    g_mixer.SetOutput(WriteMixedAudioToRecorder);
 
+    // 采集线程一起跑就会回调，路由必须先于 Start 定下来（默认先关，启动后再定）
+    g_route = (int)AudioRoute::Off;
     if (sysOk && !g_sysAudio.Start(OnSysAudioData))
     {
         sysOk = false;
@@ -825,7 +1309,21 @@ static void StartRecording()
         micOk = false;
         g_st.audioMicInfo = L"麦克风音频流启动失败";
     }
-    if (sysOk && micOk)
+    // 采集流真正跑起来之后再定最终可用性（Open 成功但 Start 失败也要算不可用），
+    // 录屏页静音按钮读的是它：必须在 Open/Start 全部完成之后写，且此后不再清零
+    g_st.audioMicOk = micOk;
+    // 双音轨只在「两路都开 + 用户选了双音轨 + 编码器真的建出了两条轨」时成立。
+    // 最后一环必须问 HasDualAudio()：Recorder 建双音轨失败会内部回退单音轨，
+    // 此时若仍按双音轨路由，麦克风那条 track 1 会被静默丢弃（录音整条消失）
+    const bool dual = sysOk && micOk && g_rec.HasDualAudio();
+    // 编码器建了两条轨、但其中一路采集没启动起来：那条轨会一帧数据都没有。
+    // 让在写的那一路顺带补等长静音，避免出现「空音轨」这种 MF 不保证能正常收尾的形态
+    g_dualFillTrack = -1;
+    if (g_rec.HasDualAudio() && sysOk != micOk)
+        g_dualFillTrack = sysOk ? 1 : 0;
+    if (dual)
+        g_route = (int)AudioRoute::Dual;
+    else if (sysOk && micOk)
         g_route = (int)AudioRoute::Mix;
     else if (sysOk)
         g_route = (int)AudioRoute::SysDirect;
@@ -835,13 +1333,30 @@ static void StartRecording()
         g_route = (int)AudioRoute::Off;
 
     g_st.recording = true;
+    g_segStartTick = g_st.recordStartTick;
+    g_segPausedMs = 0;
+    g_segPaths.push_back(path);
     const wchar_t* audioMode = !sysOk && !micOk ? L"无"
+                         : dual                     ? L"系统声音+麦克风（双音轨）"
                          : (sysOk && micOk)          ? L"系统声音+麦克风（混音）"
                          : sysOk                     ? L"系统声音"
                                                     : L"麦克风";
     g_st.SetToast(L"开始录制: " + EllipsizePath(path, 36));
-    LOG_INFO(L"录制开始: 文件=%s, 输出分辨率=%ux%u(源%ux%u), fps=%d, 码率=%dMbps, 音频=%ls",
-             path.c_str(), recW, recH, w, h, g_cfg.fps, bitrate, audioMode);
+    LOG_INFO(L"录制开始: 文件=%s, 输出分辨率=%ux%u(源%ux%u), fps=%d, 码率=%dMbps, 音频=%ls, GOP=%ds, 分段=%dmin",
+             path.c_str(), recW, recH, w, h, g_cfg.fps, bitrate, audioMode,
+             g_cfg.gopSec, g_cfg.segmentMin);
+    // 悬浮控制条：录制开始才创建/显示，停止后隐藏（它不属于主窗口，必须显式管理）
+    if (g_cfg.showOverlayBar)
+    {
+        OverlayBarShow(CurrentOverlayState());
+        // 日志是排查「录制时没看到悬浮条」的唯一线索：能区分「没显示」与
+        // 「显示了但被全屏程序盖住/拖到屏幕外」两种情况
+        LOG_INFO(L"悬浮控制条: 已请求显示（设置开关=开，位置=主显示器右上角）");
+    }
+    else
+    {
+        LOG_INFO(L"悬浮控制条: 未显示（录屏页「录制中显示悬浮控制条」为关闭状态）");
+    }
 }
 
 static void StopRecordingPhase1()   // 快速路径：停止写入，UI 本帧显示"正在保存"
@@ -850,6 +1365,17 @@ static void StopRecordingPhase1()   // 快速路径：停止写入，UI 本帧�
         return;
     LOG_INFO(L"用户请求停止录制, 停止写入进入保存阶段");
     g_st.recording = false;
+    // 悬浮条在停止后立即隐藏：保存期间它留在屏幕上只会显示「正在保存」并挡住内容
+    OverlayBarHide();
+    // 正在切分片时不能直接 Stop：工作线程可能正持有编码器做 Finalize/Init
+    // （Recorder 内部有锁，但主线程 join 会让 UI 卡住数秒）。先等它收尾再走停止
+    if (g_rotating.load())
+    {
+        if (g_rotThread.joinable())
+            g_rotThread.join();
+        g_rotateDone.store(false);
+        g_rotating = false;
+    }
     StopAudio();
     g_st.saving = true;
 }
@@ -884,6 +1410,23 @@ static void StopRecordingPhase2()    // 帧末执行：首帧起线程 Finalize�
         g_saveThread.join();
     g_saveLaunched = false;
     g_st.saving = false;
+    OverlayBarHide();
+    // 分段录制：历史里按时间顺序记下全部片段（最近的在最前）。
+    // PushRecent 是头插，故必须正序遍历——倒序遍历再头插会把最早那片顶到最前，
+    // 录屏页只显示前 4 条，末尾（最新）的分片反而看不到
+    if (g_segPaths.size() > 1)
+    {
+        for (const std::wstring& p : g_segPaths)
+            PushRecent(g_st.recentRecs, p);
+        const std::wstring msg = L"录制已保存，共 " +
+                                 std::to_wstring((int)g_segPaths.size()) + L" 个分段文件";
+        g_st.SetToast(msg);
+        LOG_INFO(L"录制保存完成: 共 %d 个分段, 最后一片 %s",
+                 (int)g_segPaths.size(), g_lastRecPath.c_str());
+        g_segPaths.clear();
+        return;
+    }
+    g_segPaths.clear();
     PushRecent(g_st.recentRecs, g_lastRecPath);
     if (g_cfg.openFolderAfterRec && !g_lastRecPath.empty())
     {
@@ -908,6 +1451,8 @@ static void PauseRecording()
     g_st.paused = true;
     g_st.SetToast(L"录制已暂停");
     LOG_INFO(L"录制暂停");
+    if (g_cfg.showOverlayBar)
+        OverlayBarShow(CurrentOverlayState());
 }
 
 static void ResumeRecording()
@@ -919,10 +1464,22 @@ static void ResumeRecording()
     if (pausedDur > 0)
         g_st.baseTime += pausedDur;
     g_st.pausedMsTotal += (long long)(GetTickCount64() - g_st.pauseStartTick);
+    // 分片内的暂停累计（切分片时清零）：分片到点判据扣的是它，不是全局累计。
+    // 暂停若跨过了切分片（尺寸变化切片时用户正好按着暂停），只把落在本片内的那段计入
+    {
+        const ULONGLONG nowTick = GetTickCount64();
+        long long segPause = (long long)(nowTick - g_st.pauseStartTick);
+        if (g_segStartTick != 0 && g_st.pauseStartTick < g_segStartTick)
+            segPause -= (long long)(g_segStartTick - g_st.pauseStartTick);
+        if (segPause > 0)
+            g_segPausedMs += segPause;
+    }
     g_st.pauseStartTick = 0;
     g_st.paused = false;
     g_st.SetToast(L"录制已继续");
     LOG_INFO(L"录制继续: 暂停时长 %lld/100ns", pausedDur);
+    if (g_cfg.showOverlayBar)
+        OverlayBarShow(CurrentOverlayState());
 }
 
 // 空闲时麦克风试音：只采电平不写文件，5 秒自动停
@@ -1027,7 +1584,8 @@ static void UpdateTray()
 static void ApplyHotkeys()
 {
     g_hotkey.Apply(g_hwnd, g_cfg);
-    g_ui.SetHotkeyText(g_cfg.hotkeyCapture, g_cfg.hotkeyRecord, g_cfg.hotkeyShow);
+    g_ui.SetHotkeyText(g_cfg.hotkeyCapture, g_cfg.hotkeyRecord, g_cfg.hotkeyShow,
+                       g_cfg.hotkeyPause, g_cfg.hotkeyAnnot);
     SaveSettings(g_cfg);
 }
 
@@ -1170,6 +1728,30 @@ static LRESULT WINAPI WndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam)
             else if (g_st.recording)            g_st.wantStopRecord = true;
             else                                g_st.wantStartRecord = true;
             break;
+        case HK_PAUSE_ID:
+            // 暂停/继续：只在录制中有效（空闲与保存阶段按了没有任何副作用）
+            if (g_st.recording && !g_st.saving)
+            {
+                if (g_st.paused) g_st.wantResume = true;
+                else             g_st.wantPause = true;
+            }
+            break;
+        case HK_ANNOT_ID:
+            // 实时标注层：录制中才允许（空闲时没有画面可标注，且会挡住操作）。
+            // 开/关都直接切换，样式取设置里上次保存的工具与颜色
+            if (g_st.recording && !g_st.saving && !g_rotating.load())
+            {
+                const int toolIdx = (g_cfg.liveAnnotTool < 0 || g_cfg.liveAnnotTool >= (int)LiveAnnotTool::Count)
+                                        ? 0 : g_cfg.liveAnnotTool;
+                const bool on = LiveAnnotToggle((LiveAnnotTool)toolIdx, g_cfg.liveAnnotColor);
+                g_st.SetToast(on ? L"实时标注已开启（Esc 退出）" : L"实时标注已关闭");
+                LOG_INFO(L"实时标注: %s", on ? L"开启" : L"关闭");
+            }
+            else if (!g_st.recording)
+            {
+                g_st.SetToast(L"实时标注仅在录制中可用");
+            }
+            break;
         case HK_SHOW_ID:
             g_st.wantShowWindow = true;
             break;
@@ -1233,13 +1815,10 @@ static LRESULT WINAPI WndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam)
         // 有托盘时不退出，改为最小化到托盘
         if (g_tray.Valid())
         {
+            // 关闭窗口 = 收进托盘，且刻意不弹气泡：用户关主界面时不该再被提示
+            // 「程序仍在后台运行」。托盘图标常驻 + 托盘菜单「显示主窗口」已足够说明。
             ShowWindow(hWnd, SW_HIDE);
-            if (!g_trayHintShown)
-            {
-                g_trayHintShown = true;
-                g_tray.Notify(L"Capture 仍在后台运行",
-                              L"点击托盘图标可再次打开，双击恢复窗口。");
-            }
+            LOG_INFO(L"主窗口已收进托盘（不弹气泡提示）");
             return 0;
         }
         break;
@@ -1268,6 +1847,16 @@ int WINAPI wWinMain(
     // 直接退出，助手就永远等不到该做的换文件动作
     if (Update::RunApplyHelper())
         return 0;
+
+    // ---- 命令行自动化（--record / --shot）----
+    // 必须排在单实例互斥量之前：CI/批处理可能同时拉起多个实例，
+    // 而 CLI 模式不建主窗口、不注册热键，与 GUI 实例互不干扰。
+    // 返回 -1 = 不是命令行模式，继续走 GUI 流程
+    {
+        const int cliCode = CliRunFromCommandLine();
+        if (cliCode >= 0)
+            return cliCode;
+    }
 
     // ---- 单实例 ----
     // 必须在 LogInit 之前判定：日志名按启动秒级时间戳生成，若第二个实例先初始化日志，
@@ -1311,8 +1900,30 @@ int WINAPI wWinMain(
         return 0;
     }
 
+    // 崩溃转储必须在日志/配置之前装好：任何后续初始化都可能崩，
+    // 而且处理器本身不依赖日志系统（崩溃时日志锁可能是坏的）
+    InstallCrashHandler();
+
     LogInit();
     LOG_INFO(L"程序入口 wWinMain");
+
+    // ---- 上次异常退出的转储 ----
+    // 只提示一次：TakeCrashReport 会把文件改名加 seen_ 前缀，
+    // 用户没处理也不会每次启动都弹
+    {
+        std::wstring dmp, txt;
+        if (TakeCrashReport(dmp, txt))
+        {
+            LOG_WARN(L"发现上次异常退出的转储: %s", dmp.c_str());
+            std::wstring msg =
+                L"上次运行时程序异常退出，已自动保存崩溃转储文件：\n\n" + dmp +
+                L"\n\n可以把它发给开发者用于定位问题。是否打开所在文件夹？";
+            if (MessageBoxW(nullptr, msg.c_str(), L"Capture",
+                            MB_ICONWARNING | MB_YESNO) == IDYES)
+                RevealInExplorer(dmp);
+        }
+        CleanupCrashDumps(10);   // 只留最近 10 份，避免日志目录无限膨胀
+    }
 
     // ---- 系统版本下限 ----
     // 画面抓取走 Windows.Graphics.Capture（需 Win10 1803 / 内部版本 17763）。
@@ -1444,6 +2055,10 @@ int WINAPI wWinMain(
 
     // ---- 托盘 + 全局热键 + UI ----
     g_tray.Create(g_hwnd);
+    // 悬浮控制条：窗口在录制开始时才创建，这里只登记回调
+    OverlayBarInit(GetModuleHandleW(nullptr), OnOverlayAction);
+    // 实时标注层同理：只在按热键时创建/显示，这里只登记回调
+    LiveAnnotInit(GetModuleHandleW(nullptr), OnLiveAnnotAction);
     g_ui.Init(&g_st, &g_cfg, g_hwnd);
     ApplyHotkeys();
 
@@ -1660,6 +2275,21 @@ int WINAPI wWinMain(
             g_st.wantResume = false;
             ResumeRecording();
         }
+        // 麦克风静音切换：只改标志，采集线程下一次回调就按新状态走
+        // （不丢块、不重开设备，故不需要停录制）
+        if (g_st.wantMicMuteToggle)
+        {
+            g_st.wantMicMuteToggle = false;
+            if (g_st.recording && g_recMicOk)
+            {
+                const bool muted = !g_st.micMuted.load();
+                g_st.micMuted = muted;
+                g_st.SetToast(muted ? L"麦克风已静音" : L"麦克风已取消静音");
+                LOG_INFO(L"麦克风静音=%d", muted ? 1 : 0);
+                if (g_cfg.showOverlayBar)
+                    OverlayBarShow(CurrentOverlayState());
+            }
+        }
         // 窗口捕获空闲期间目标窗口被关闭：WGC 不再出帧，预览会永久冻结在最后一帧，
         // 按开始录制又只会弹「所选窗口已关闭」而不会自动回退。主动走一遍
         // StartPreviewCapture 的回退分支（复位来源到显示器 + 重启捕获），与启动时一致。
@@ -1711,12 +2341,50 @@ int WINAPI wWinMain(
         }
         if (g_micTestActive && GetTickCount64() >= g_micTestUntil)
             StopMicTest(false);
+        // 分段：轮询切分片的收尾（工作线程已 Finalize 旧片并建好新片）
+        PollSegmentRotation();
+        // 分段：到点自动切下一片。判据用「分片开始时刻」而不是录制总时长，
+        // 暂停段已经被 baseTime 剪掉，但墙钟仍会走，故这里扣掉本分片的累计暂停时长
+        // （g_segPausedMs，切分片时清零；全局 pausedMsTotal 跨分片，扣它会越切越偏）
+        if (g_st.recording && !g_st.paused && g_cfg.segmentMin > 0 &&
+            !g_rotating.load() && g_segIndex > 0)
+        {
+            const long long segMs = (long long)(GetTickCount64() - g_segStartTick) - g_segPausedMs;
+            if (segMs >= (long long)g_cfg.segmentMin * 60 * 1000)
+            {
+                UINT sw = 0, sh = 0;
+                if (g_rec.SourceSize(sw, sh))
+                    BeginSegmentRotation(sw, sh);
+            }
+        }
         // 录制过程中画面源尺寸变了（切分辨率 / 插拔显示器 / 旋转屏幕）：
-        // 编码器已按旧尺寸配置，继续写会拉伸且每帧重建暂存纹理，故就地中止
+        // 编码器已按旧尺寸配置，继续写会拉伸且每帧重建暂存纹理。
+        // 有分段能力时改为「结束当前片 + 按新尺寸开下一片」，用户拿到的是两段可播视频
+        // 而不是一段报废；未启用分段时保持原行为（中止并提示）
         if (g_st.recording && g_rec.IsSrcSizeBroken())
         {
-            g_st.wantStopRecord = true;
-            g_st.errPopup = "录制过程中画面尺寸发生变化（切换分辨率或旋转屏幕），本次录制已中止";
+            if (g_cfg.segmentMin > 0)
+            {
+                if (!g_rotating.load())
+                {
+                    // 必须用「变化后的新尺寸」重建：照 SourceSize() 的旧尺寸重建，
+                    // 新片写第一帧就又会判定尺寸不符，陷入无限切分片
+                    UINT sw = 0, sh = 0;
+                    if (!g_rec.BrokenSourceSize(sw, sh))
+                        g_rec.SourceSize(sw, sh);
+                    if (sw > 0 && sh > 0)
+                    {
+                        g_segNoCrop = true;   // 旧裁剪矩形对新尺寸已失效
+                        BeginSegmentRotation(sw, sh);
+                    }
+                }
+            }
+            else
+            {
+                g_st.wantStopRecord = true;
+                g_st.errPopup = "录制过程中画面尺寸发生变化（切换分辨率或旋转屏幕），本次录制已中止；\n"
+                                "可在录屏页打开「分段」后，尺寸变化会自动切分成两段继续录";
+            }
         }
         // 窗口捕获时窗口被关了：不再有新帧，继续录只会得到冻结画面，就地中止
         if (g_st.recording && g_cfg.captureSource == CapWindow && !IsWindow(g_st.capWindow))
@@ -1804,6 +2472,10 @@ int WINAPI wWinMain(
                 lastDiskTick = now;
         }
 
+        // ---- 截图异步保存收尾 ----
+        // 保存线程只做编码写盘，提示/自动复制/历史都在这里回主线程处理
+        PollShotSave();
+
         // ---- 文字识别结果 ----
         // OCR 在工作线程跑，主循环只做非阻塞轮询；结果窗已关闭时退化为 Toast/弹窗
         {
@@ -1854,6 +2526,25 @@ int WINAPI wWinMain(
             g_gfx.Present();
         }
 
+        // 悬浮控制条：只有「录制中」才显示，保存阶段必须保持隐藏
+        // （Finalize 期间它只会显示「正在保存」并挡住画面，见 StopRecordingPhase1 的注释；
+        // 这里若把 saving 也算进显示条件，Phase1 的隐藏会被下一帧立刻撤销）
+        // 录制中关掉开关也要立刻收起，故用 show/hide 两个分支而不是只 show
+        //
+        // 空闲时另有一次「预览」通道：悬浮条只在录制中出现，用户不录制就完全看不到它，
+        // 容易以为功能没生效。录屏页的预览按钮让它在空闲时显示 5 秒
+        if (g_st.wantOverlayPreview)
+        {
+            g_st.wantOverlayPreview = false;
+            g_overlayPreviewUntil = GetTickCount64() + 5000;
+            LOG_INFO(L"悬浮控制条: 空闲预览 5 秒");
+        }
+        const bool overlayPreview = !g_st.recording && GetTickCount64() < g_overlayPreviewUntil;
+        if ((g_st.recording || overlayPreview) && g_cfg.showOverlayBar)
+            OverlayBarShow(CurrentOverlayState());
+        else
+            OverlayBarHide();
+
         // Finalize 放在帧末：用户先看到"正在保存…"再阻塞
         if (g_st.saving)
             StopRecordingPhase2();
@@ -1861,12 +2552,21 @@ int WINAPI wWinMain(
 
     // ---- 清理 ----
     LOG_INFO(L"消息循环结束, 开始清理资源");
-    // 识别结果窗不归主窗口所有，必须显式销毁；工作线程在退出前收尾
+    // 识别结果窗与贴图窗口都不归主窗口所有，必须显式销毁；工作线程在退出前收尾
     CloseOcrResultWindow();
+    CloseAllPinWindows();
+    LiveAnnotShutdown();
+    OverlayBarShutdown();
     ShutdownOcr();
     // 异步保存线程兜底（正常退出时保存早已完成，此处 join 立即返回）
     if (g_saveThread.joinable())
         g_saveThread.join();
+    // 分段切换线程同理：它可能正在 Finalize/Init 编码器，join 后才能碰 g_rec
+    if (g_rotThread.joinable())
+        g_rotThread.join();
+    // 截图保存线程同理：退出时若还在写盘，等它写完再拆资源
+    if (g_shotSave.th.joinable())
+        g_shotSave.th.join();
     // 更新相关的运行态回写配置：检查时刻决定下次启动是否自动查，
     // 忽略的版本决定以后还提不提（两者都由设置页/更新流程改动）
     g_cfg.updateLastCheck = Update::LastCheckUnix();

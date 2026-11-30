@@ -83,7 +83,7 @@
     <Link>
       <SubSystem>Windows</SubSystem>
       <GenerateDebugInformation>true</GenerateDebugInformation>
-      <AdditionalDependencies>d3d11.lib;dxgi.lib;d3dcompiler.lib;windowsapp.lib;mfplat.lib;mfreadwrite.lib;mfuuid.lib;ole32.lib;windowscodecs.lib;shell32.lib;comctl32.lib;shlwapi.lib;propsys.lib;winhttp.lib;imm32.lib;dwmapi.lib;gdiplus.lib;comdlg32.lib;%(AdditionalDependencies)</AdditionalDependencies>
+      <AdditionalDependencies>d3d11.lib;dxgi.lib;d3dcompiler.lib;windowsapp.lib;mfplat.lib;mfreadwrite.lib;mfuuid.lib;ole32.lib;windowscodecs.lib;shell32.lib;comctl32.lib;shlwapi.lib;propsys.lib;winhttp.lib;imm32.lib;dwmapi.lib;gdiplus.lib;comdlg32.lib;dbghelp.lib;bcrypt.lib;%(AdditionalDependencies)</AdditionalDependencies>
     </Link>
     <Manifest>
       <EnableSegmentHeap>true</EnableSegmentHeap>
@@ -119,7 +119,7 @@
     <Link>
       <SubSystem>Windows</SubSystem>
       <GenerateDebugInformation>true</GenerateDebugInformation>
-      <AdditionalDependencies>d3d11.lib;dxgi.lib;d3dcompiler.lib;windowsapp.lib;mfplat.lib;mfreadwrite.lib;mfuuid.lib;ole32.lib;windowscodecs.lib;shell32.lib;comctl32.lib;shlwapi.lib;propsys.lib;winhttp.lib;imm32.lib;dwmapi.lib;gdiplus.lib;comdlg32.lib;%(AdditionalDependencies)</AdditionalDependencies>
+      <AdditionalDependencies>d3d11.lib;dxgi.lib;d3dcompiler.lib;windowsapp.lib;mfplat.lib;mfreadwrite.lib;mfuuid.lib;ole32.lib;windowscodecs.lib;shell32.lib;comctl32.lib;shlwapi.lib;propsys.lib;winhttp.lib;imm32.lib;dwmapi.lib;gdiplus.lib;comdlg32.lib;dbghelp.lib;bcrypt.lib;%(AdditionalDependencies)</AdditionalDependencies>
     </Link>
     <Manifest>
       <EnableSegmentHeap>true</EnableSegmentHeap>
@@ -146,7 +146,7 @@
     <Link>
       <SubSystem>Windows</SubSystem>
       <GenerateDebugInformation>true</GenerateDebugInformation>
-      <AdditionalDependencies>d3d11.lib;dxgi.lib;d3dcompiler.lib;windowsapp.lib;mfplat.lib;mfreadwrite.lib;mfuuid.lib;ole32.lib;windowscodecs.lib;shell32.lib;comctl32.lib;shlwapi.lib;propsys.lib;winhttp.lib;imm32.lib;dwmapi.lib;gdiplus.lib;comdlg32.lib;%(AdditionalDependencies)</AdditionalDependencies>
+      <AdditionalDependencies>d3d11.lib;dxgi.lib;d3dcompiler.lib;windowsapp.lib;mfplat.lib;mfreadwrite.lib;mfuuid.lib;ole32.lib;windowscodecs.lib;shell32.lib;comctl32.lib;shlwapi.lib;propsys.lib;winhttp.lib;imm32.lib;dwmapi.lib;gdiplus.lib;comdlg32.lib;dbghelp.lib;bcrypt.lib;%(AdditionalDependencies)</AdditionalDependencies>
     </Link>
     <Manifest>
       <EnableSegmentHeap>true</EnableSegmentHeap>
@@ -177,7 +177,7 @@
     <Link>
       <SubSystem>Windows</SubSystem>
       <GenerateDebugInformation>true</GenerateDebugInformation>
-      <AdditionalDependencies>d3d11.lib;dxgi.lib;d3dcompiler.lib;windowsapp.lib;mfplat.lib;mfreadwrite.lib;mfuuid.lib;ole32.lib;windowscodecs.lib;shell32.lib;comctl32.lib;shlwapi.lib;propsys.lib;winhttp.lib;imm32.lib;dwmapi.lib;gdiplus.lib;comdlg32.lib;%(AdditionalDependencies)</AdditionalDependencies>
+      <AdditionalDependencies>d3d11.lib;dxgi.lib;d3dcompiler.lib;windowsapp.lib;mfplat.lib;mfreadwrite.lib;mfuuid.lib;ole32.lib;windowscodecs.lib;shell32.lib;comctl32.lib;shlwapi.lib;propsys.lib;winhttp.lib;imm32.lib;dwmapi.lib;gdiplus.lib;comdlg32.lib;dbghelp.lib;bcrypt.lib;%(AdditionalDependencies)</AdditionalDependencies>
     </Link>
     <Manifest>
       <EnableSegmentHeap>true</EnableSegmentHeap>
@@ -215,6 +215,7 @@
     <ClInclude Include="src\core\resource.h" />
     <ClInclude Include="src\core\version.h" />
     <ClInclude Include="src\core\update.h" />
+    <ClInclude Include="src\core\crash.h" />
     <ClInclude Include="src\core\share.h" />
     <ClInclude Include="src\ocr\ocr.h" />
     <ClInclude Include="src\app_state.h" />
@@ -227,6 +228,11 @@
     <ClInclude Include="src\ui\ui_widgets.h" />
     <ClInclude Include="src\ui\page_capture.h" />
     <ClInclude Include="src\ui\ocr_window.h" />
+    <ClInclude Include="src\ui\pin_window.h" />
+    <ClInclude Include="src\ui\overlay_bar.h" />
+    <ClInclude Include="src\ui\live_annot.h" />
+    <ClInclude Include="src\audio\audio_fx.h" />
+    <ClInclude Include="src\core\cli.h" />
     <ClInclude Include="src\ui\page_record.h" />
     <ClInclude Include="imgui\imgui_internal.h" />
     <ClInclude Include="imgui\imstb_rectpack.h" />
@@ -251,6 +257,7 @@
     <ClCompile Include="src\core\autostart.cpp" />
     <ClCompile Include="src\core\appicon.cpp" />
     <ClCompile Include="src\core\update.cpp" />
+    <ClCompile Include="src\core\crash.cpp" />
     <ClCompile Include="src\core\share.cpp" />
     <ClCompile Include="src\ocr\ocr.cpp" />
     <ClCompile Include="src\settings\settings.cpp" />
@@ -262,6 +269,11 @@
     <ClCompile Include="src\ui\ui_widgets.cpp" />
     <ClCompile Include="src\ui\page_capture.cpp" />
     <ClCompile Include="src\ui\ocr_window.cpp" />
+    <ClCompile Include="src\ui\pin_window.cpp" />
+    <ClCompile Include="src\ui\overlay_bar.cpp" />
+    <ClCompile Include="src\ui\live_annot.cpp" />
+    <ClCompile Include="src\audio\audio_fx.cpp" />
+    <ClCompile Include="src\core\cli.cpp" />
     <ClCompile Include="src\ui\page_record.cpp" />
     <ClCompile Include="imgui\imgui_tables.cpp" />
     <ClCompile Include="imgui\imgui_widgets.cpp" />

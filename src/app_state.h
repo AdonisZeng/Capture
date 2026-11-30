@@ -71,7 +71,17 @@ struct AppState
     bool wantCaptureRestart = false;  // 画面来源变化，空闲时重启预览捕获
     bool wantCursorRefresh  = false;  // 光标开关变化，实时刷到 WGC 会话
     bool wantMicTest        = false;  // 空闲时打开麦克风做电平试音（5 秒自动停）
+    // 录制中把麦克风静音 / 取消静音。悬浮控制条与录屏页按钮都只改这两个请求，
+    // 真正的状态在主循环里改（与暂停/停止同一条路，避免两处状态各写一份）
+    bool wantMicMuteToggle  = false;
+    std::atomic<bool> micMuted { false };   // 当前是否静音（音频线程读）
+    // 本次录制是否真的有麦克风轨（录屏页据此决定静音按钮可用性；
+    // 与 Recorder 的轨数、g_recMicOk 同源，启动录制时写入）
+    std::atomic<bool> audioMicOk { false };
     bool wantCancelCountdown = false; // 取消延时开始的倒计时
+    // 空闲时预览一次悬浮控制条（5 秒）。悬浮条只在录制中出现，用户没有录制时
+    // 完全看不到它，容易以为功能没生效——录屏页的「预览」按钮置位本标记
+    bool wantOverlayPreview = false;
     bool wantApplyUpdate    = false;  // 更新已就绪且用户确认替换：退出主进程，
                                      // 由助手进程完成换文件（Update::Apply 已返回 true）
 

@@ -5,6 +5,7 @@
 #include "util.h"
 
 #include <winhttp.h>
+#include <bcrypt.h>     // SHA-256：BCrypt 流式哈希（链接 bcrypt.lib）
 #include <shellapi.h>   // ShellExecuteW：用默认浏览器打开 Release 页
 
 #include <atomic>
@@ -112,6 +113,9 @@ constexpr size_t kMaxJsonBytes = 2u * 1024 * 1024;
 // 单个 exe 产物的下载上限。产物大小以 Release 元数据里的 size 为准并逐字节核对，
 // 这里只作兜底：响应体出问题时不能让它无限制往磁盘里写
 constexpr size_t kMaxAssetBytes = 256u * 1024 * 1024;
+// .sha256 校验附件只有几十字节（64 位十六进制，可能带文件名），64KB 已经荒谬地富余。
+// 它走 HttpGet 的内存分支（fileSink 为空），故这个上限同时也是内存上限
+constexpr size_t kMaxHashBytes = 64u * 1024;
 // 网络/下载的块大小
 constexpr DWORD kChunkBytes = 64 * 1024;
 // 最多跟随的重定向跳数（产物直链会 302 到对象存储）
@@ -128,6 +132,11 @@ struct Shared
     long long    doneBytes = 0;
     long long    totalBytes = 0;
     std::wstring newFile;          // 已下载待安装的 exe 完整路径
+    // SHA-256 校验附件（<产物名>.sha256）的名字与直链。不能塞进 Update::Info：
+    // 那是 update.h 的公开结构，本次改动只允许动 update.cpp，
+    // 故放在文件内的 Shared 里，随 g.info 一起在检查阶段填好
+    std::string  hashName;
+    std::string  hashUrl;
     bool         noticePending = false;   // 有新版本待提示（appIdle 时由 Tick 消费）
     std::wstring skipTag;          // 用户选择忽略的版本
     bool         autoCheck = true;
@@ -245,6 +254,17 @@ bool StartsWithNoCase(const std::string& s, const char* prefix)
     if (s.size() < n) return false;
     for (size_t i = 0; i < n; ++i)
         if (LowerAscii(s[i]) != LowerAscii(prefix[i]))
+            return false;
+    return true;
+}
+
+// 整串比较（大小写不敏感）：校验附件名必须与「exe 名 + .sha256」完全一致，
+// 不能只看后缀，否则同 Release 里别的产物的哈希会被误配过来
+bool EqualsNoCase(const std::string& s, const std::string& other)
+{
+    if (s.size() != other.size()) return false;
+    for (size_t i = 0; i < s.size(); ++i)
+        if (LowerAscii(s[i]) != LowerAscii(other[i]))
             return false;
     return true;
 }
@@ -522,7 +542,10 @@ bool SplitUrl(const std::string& url, std::wstring& host, std::wstring& path)
 
 // 打开会话：UA + 强制 TLS 1.2 及以上。
 // 切勿设置 WINHTTP_OPTION_SECURITY_FLAGS 的 IGNORE_* 标志——那等于关掉证书链校验，
-// 而证书链是更新通道唯一的可信度来源（无签名、无哈希校验）
+// 而证书链是更新通道的基础可信度来源。
+// 完整性另有 SHA-256 校验：发布流程会额外上传 <产物名>.sha256 附件，下载后比对
+// （老版本发布没有该附件时只记 WARN 并继续）。但 exe 仍无代码签名，
+// 哈希只能证明「下到的字节与发布者给出的一致」，证明不了发布者是谁
 bool OpenSession(HINTERNET& hSession, std::string& err)
 {
     const std::wstring ua = W(std::string("Capture/") + Update::VersionString());
@@ -799,9 +822,19 @@ FetchResult HttpGet(const std::string& url, const char* acceptHeader,
 //     Capture-x64.exe / Capture-win32.exe
 // 大小写不敏感比较（GitHub 附件名原样返回，正常就是这个写法）。
 // 同一 Release 下两个架构各一个附件，不会重名。
+// 同时挑出两样东西（都要在同一个 Release 的 assets 里找）：
+//   1. 本架构的 exe 产物  -> name / url / size
+//   2. 该 exe 的 SHA-256 校验附件（<产物名>.sha256）-> hashUrl / hashName
+// 校验附件是发布流程额外上传的，老版本发布没有，故 hashUrl 为空不算失败。
+// 不能因为找不到附件就整个返回 false：那样会把「能装但没有哈希」的发布也挡掉，
+// 破坏向后兼容。
 bool ParseAssets(const std::string& js, const char* arch,
-                 std::string& name, std::string& url, long long& size)
+                 std::string& name, std::string& url, long long& size,
+                 std::string& hashUrl, std::string& hashName)
 {
+    hashUrl.clear();
+    hashName.clear();
+
     const size_t keyPos = js.find("\"assets\"");
     if (keyPos == std::string::npos)
         return false;
@@ -813,6 +846,7 @@ bool ParseAssets(const std::string& js, const char* arch,
     // （docs/RELEASING.md 的发布清单用的就是这个形式）
     const std::string archSuffix = std::string("-") + arch + ".exe";
 
+    bool foundExe = false;
     int depth = 0;
     size_t objStart = std::string::npos;
     for (size_t i = lb; i < js.size(); ++i)
@@ -833,20 +867,29 @@ bool ParseAssets(const std::string& js, const char* arch,
                 const std::string block = js.substr(objStart, i - objStart + 1);
                 objStart = std::string::npos;
                 std::string an, au;
-                long long asz = 0;
                 if (JsonFindString(block, "name", an) &&
                     JsonFindString(block, "browser_download_url", au))
                 {
+                    long long asz = 0;
                     JsonFindInt(block, "size", asz);
                     // 固定名匹配（大小写不敏感）：必须同时满足前缀与架构后缀，
                     // 避免同 Release 里其他 exe 被误挑
-                    if (StartsWithNoCase(an, "Capture-") &&
+                    if (!foundExe && StartsWithNoCase(an, "Capture-") &&
                         EndsWithNoCase(an, archSuffix.c_str()))
                     {
                         name = an;
                         url = au;
                         size = asz;
-                        return true;
+                        foundExe = true;
+                    }
+                    // 哈希附件名必须与「exe 名 + .sha256」整串一致（大小写不敏感）。
+                    // 不按后缀宽松匹配：同 Release 下两个架构各有一个附件，
+                    // 宽松匹配会把另一个架构的哈希配过来，校验必然失败
+                    if (foundExe && EndsWithNoCase(an, ".sha256") &&
+                        EqualsNoCase(an, name + ".sha256"))
+                    {
+                        hashName = an;
+                        hashUrl = au;
                     }
                 }
             }
@@ -857,11 +900,59 @@ bool ParseAssets(const std::string& js, const char* arch,
         }
     }
 
-    return false;
+    // 哈希附件可能排在 exe 对象之前（assets 顺序由上传顺序决定），
+    // 所以第一次扫完后若 exe 找到而附件没找到，再整段扫一遍补上
+    if (foundExe && hashUrl.empty())
+    {
+        const std::string want = name + ".sha256";
+        depth = 0;
+        objStart = std::string::npos;
+        for (size_t i = lb; i < js.size(); ++i)
+        {
+            const char c = js[i];
+            if (c == '{')
+            {
+                if (depth == 0) objStart = i;
+                ++depth;
+            }
+            else if (c == '}')
+            {
+                if (depth == 0)
+                    break;
+                --depth;
+                if (depth == 0 && objStart != std::string::npos)
+                {
+                    const std::string block = js.substr(objStart, i - objStart + 1);
+                    objStart = std::string::npos;
+                    std::string an, au;
+                    if (JsonFindString(block, "name", an) &&
+                        JsonFindString(block, "browser_download_url", au) &&
+                        EndsWithNoCase(an, ".sha256") && EqualsNoCase(an, want))
+                    {
+                        hashName = an;
+                        hashUrl = au;
+                        break;
+                    }
+                }
+            }
+            else if (c == ']' && depth == 0)
+            {
+                break;
+            }
+        }
+    }
+
+    return foundExe;
 }
 
-bool ParseRelease(const std::string& js, Update::Info& info)
+// hashUrl / hashName 是 .sha256 校验附件的直链与名字。Update::Info 是 update.h 的
+// 公开结构（本次不改头文件），故这两个值经出参交给调用方存进文件内的 Shared。
+// 附件是可选产物：老版本发布没传时 hashUrl 为空，不影响安装
+bool ParseRelease(const std::string& js, Update::Info& info,
+                  std::string& hashUrl, std::string& hashName)
 {
+    hashUrl.clear();
+    hashName.clear();
     if (!JsonFindString(js, "tag_name", info.tag))
         return false;
     JsonFindString(js, "body", info.notes);
@@ -869,8 +960,212 @@ bool ParseRelease(const std::string& js, Update::Info& info)
     if (!ParseSemVer(info.tag, info.major, info.minor, info.patch))
         return false;
     if (!ParseAssets(js, Update::ArchName(), info.assetName, info.assetUrl,
-                     info.assetSize))
+                     info.assetSize, hashUrl, hashName))
         return false;
+    return true;
+}
+
+// ===========================================================================
+// SHA-256 完整性校验
+//
+// 发布流程会额外上传 <产物名>.sha256 附件（内容为十六进制哈希，可能带换行/
+// 空格/大写，也可能是 "hash  filename" 的 sha256sum 格式）。下载完 exe 后
+// 用它核对本地文件，能挡住传输损坏、CDN/代理改写与「等长替换」——
+// 这是 size 逐字节核对做不到的（size 只能发现截断）。
+// 注意：它证明的是「字节与发布者给出的一致」，exe 仍无代码签名，
+// 证明不了发布者是谁。
+// ===========================================================================
+
+// 计算指定文件的 SHA-256，返回小写十六进制（64 字符）；失败返回空串并写 err。
+// 流式读取：每次 1MB 缓冲，绝不把整个包读进内存（更新包可达上百 MB）。
+// 所有句柄（算法 / 哈希 / 文件）在每条失败路径上都成对释放。
+std::string FileSha256Hex(const std::wstring& path, std::string& err)
+{
+    constexpr DWORD kHashChunk = 1024u * 1024u;   // 1MB
+
+    HANDLE hFile = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr,
+                               OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (hFile == INVALID_HANDLE_VALUE)
+    {
+        wchar_t b[96] = {};
+        swprintf_s(b, 96, L"无法打开待校验文件(0x%08lX)", GetLastError());
+        err = WideToUtf8Str(b);
+        return std::string();
+    }
+
+    BCRYPT_ALG_HANDLE hAlg = nullptr;
+    BCRYPT_HASH_HANDLE hHash = nullptr;
+    std::vector<UCHAR> hashObj;
+    std::vector<UCHAR> digest;
+    std::vector<UCHAR> buf;
+    std::string out;
+
+    // 内联收尾：三条失败路径与成功路径共用，避免每处各写一遍释放逻辑
+    auto Cleanup = [&]()
+    {
+        if (hHash) BCryptDestroyHash(hHash);
+        if (hAlg) BCryptCloseAlgorithmProvider(hAlg, 0);
+        if (hFile != INVALID_HANDLE_VALUE) CloseHandle(hFile);
+        hHash = nullptr;
+        hAlg = nullptr;
+        hFile = INVALID_HANDLE_VALUE;
+    };
+
+    NTSTATUS st = BCryptOpenAlgorithmProvider(&hAlg, BCRYPT_SHA256_ALGORITHM, nullptr, 0);
+    if (!BCRYPT_SUCCESS(st))
+    {
+        wchar_t b[96] = {};
+        swprintf_s(b, 96, L"无法打开 SHA-256 算法提供程序(0x%08lX)", (unsigned long)st);
+        err = WideToUtf8Str(b);
+        Cleanup();
+        return std::string();
+    }
+
+    // 哈希对象的字节数要先问算法提供程序，不能按 sizeof 猜
+    DWORD objLen = 0, cb = 0;
+    st = BCryptGetProperty(hAlg, BCRYPT_OBJECT_LENGTH, (PUCHAR)&objLen, sizeof(objLen),
+                           &cb, 0);
+    if (!BCRYPT_SUCCESS(st) || objLen == 0)
+    {
+        wchar_t b[96] = {};
+        swprintf_s(b, 96, L"无法读取哈希对象长度(0x%08lX)", (unsigned long)st);
+        err = WideToUtf8Str(b);
+        Cleanup();
+        return std::string();
+    }
+    DWORD hashLen = 0;
+    st = BCryptGetProperty(hAlg, BCRYPT_HASH_LENGTH, (PUCHAR)&hashLen, sizeof(hashLen),
+                           &cb, 0);
+    if (!BCRYPT_SUCCESS(st) || hashLen == 0)
+    {
+        wchar_t b[96] = {};
+        swprintf_s(b, 96, L"无法读取摘要长度(0x%08lX)", (unsigned long)st);
+        err = WideToUtf8Str(b);
+        Cleanup();
+        return std::string();
+    }
+
+    try
+    {
+        hashObj.resize(objLen);
+        digest.resize(hashLen);
+        buf.resize(kHashChunk);
+    }
+    catch (...)
+    {
+        err = "内存不足，无法分配哈希缓冲区";
+        Cleanup();
+        return std::string();
+    }
+
+    st = BCryptCreateHash(hAlg, &hHash, hashObj.data(), objLen, nullptr, 0, 0);
+    if (!BCRYPT_SUCCESS(st))
+    {
+        wchar_t b[96] = {};
+        swprintf_s(b, 96, L"无法创建哈希对象(0x%08lX)", (unsigned long)st);
+        err = WideToUtf8Str(b);
+        Cleanup();
+        return std::string();
+    }
+
+    for (;;)
+    {
+        DWORD got = 0;
+        if (!ReadFile(hFile, buf.data(), kHashChunk, &got, nullptr))
+        {
+            wchar_t b[96] = {};
+            swprintf_s(b, 96, L"读取待校验文件失败(0x%08lX)", GetLastError());
+            err = WideToUtf8Str(b);
+            Cleanup();
+            return std::string();
+        }
+        if (got == 0)
+            break;   // EOF
+        st = BCryptHashData(hHash, buf.data(), got, 0);
+        if (!BCRYPT_SUCCESS(st))
+        {
+            wchar_t b[96] = {};
+            swprintf_s(b, 96, L"计算 SHA-256 失败(0x%08lX)", (unsigned long)st);
+            err = WideToUtf8Str(b);
+            Cleanup();
+            return std::string();
+        }
+    }
+
+    st = BCryptFinishHash(hHash, digest.data(), hashLen, 0);
+    if (!BCRYPT_SUCCESS(st))
+    {
+        wchar_t b[96] = {};
+        swprintf_s(b, 96, L"无法取出 SHA-256 摘要(0x%08lX)", (unsigned long)st);
+        err = WideToUtf8Str(b);
+        Cleanup();
+        return std::string();
+    }
+    Cleanup();
+
+    static const char kHex[] = "0123456789abcdef";
+    out.reserve(hashLen * 2);
+    for (DWORD i = 0; i < hashLen; ++i)
+    {
+        out += kHex[(digest[i] >> 4) & 0x0F];
+        out += kHex[digest[i] & 0x0F];
+    }
+    return out;
+}
+
+bool IsHexDigit(char c)
+{
+    return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F');
+}
+
+// 从 .sha256 附件正文里提取 64 位十六进制哈希（转小写）。
+// 容忍：UTF-8 BOM、前导空白/换行、sha256sum 的 "hash  filename" 格式、大小写混写。
+// 提取不到（长度不对/混入非十六进制字符）返回 false —— 调用方按「没有哈希」处理。
+bool ExtractSha256Hex(const std::string& body, std::string& out)
+{
+    out.clear();
+    size_t i = 0;
+    // UTF-8 BOM
+    if (body.size() >= 3 && (unsigned char)body[0] == 0xEF &&
+        (unsigned char)body[1] == 0xBB && (unsigned char)body[2] == 0xBF)
+        i = 3;
+    while (i < body.size() && IsSpaceAscii(body[i])) ++i;
+
+    // 连续十六进制串（遇到空白/文件名等非十六进制字符即止）
+    std::string hex;
+    while (i < body.size() && IsHexDigit(body[i]))
+        hex += LowerAscii(body[i++]);
+
+    // 必须是完整的 64 位。短于 64 说明内容不完整；
+    // 长于 64 说明后面紧跟的不是分隔符（如 "hash  filename" 里文件名直接连着），
+    // 两种都不认，交给调用方走「无哈希」分支
+    if (hex.size() != 64)
+        return false;
+    out = hex;
+    return true;
+}
+
+// 下载并解析哈希附件；成功返回小写十六进制哈希。
+// 返回 false 时不区分「没上传附件」与「下载/解析失败」——两者对安装流程都是
+// 「没有可用哈希」，由调用方记 WARN 后继续，保持对老版本发布的兼容。
+bool FetchPublishedSha256(const std::string& url, std::string& hex, std::string& why)
+{
+    const FetchResult res = HttpGet(url, "Accept: text/plain", nullptr, kMaxHashBytes, 0);
+    if (res.cancelled)
+    {
+        why = "已取消";
+        return false;
+    }
+    if (!res.ok)
+    {
+        why = res.err.empty() ? std::string("下载失败") : res.err;
+        return false;
+    }
+    if (!ExtractSha256Hex(res.body, hex))
+    {
+        why = "内容不是 64 位十六进制哈希";
+        return false;
+    }
     return true;
 }
 
@@ -893,7 +1188,8 @@ void CheckWorker()
     }
 
     Update::Info info;
-    if (!ParseRelease(res.body, info))
+    std::string hashUrl, hashName;
+    if (!ParseRelease(res.body, info, hashUrl, hashName))
     {
         // 结构不认识时把响应开头打出来：GitHub 改了字段能一眼看出
         LOG_ERR(L"Release 响应解析失败, 前 2KB: %s",
@@ -912,6 +1208,8 @@ void CheckWorker()
     {
         std::lock_guard<std::mutex> lk(g.mtx);
         g.info = info;
+        g.hashUrl = hashUrl;
+        g.hashName = hashName;
         g.failRetryDownload = false;
         if (!IsNewer(info.major, info.minor, info.patch) || skipped)
         {
@@ -922,17 +1220,22 @@ void CheckWorker()
         g.noticePending = true;
     }
     // %s 在宽字符日志里对应 wchar_t*，窄串必须转宽，否则日志里是乱码
-    LOG_INFO(L"发现新版本 %s (当前 %s), 产物 %s (%s)", W(info.tag).c_str(),
+    LOG_INFO(L"发现新版本 %s (当前 %s), 产物 %s (%s)%s", W(info.tag).c_str(),
              W(CAPTURE_VERSION_STR).c_str(), W(info.assetName).c_str(),
-             W(FormatBytes(info.assetSize)).c_str());
+             W(FormatBytes(info.assetSize)).c_str(),
+             hashUrl.empty() ? L", 无 SHA-256 附件" : L", 含 SHA-256 附件");
 }
 
 void DownloadWorker()
 {
     Update::Info info;
+    std::string hashUrl, hashName;
     {
         std::lock_guard<std::mutex> lk(g.mtx);
         info = g.info;
+        // 哈希附件信息随发布信息一起快照，重试下载时不必重新检查
+        hashUrl = g.hashUrl;
+        hashName = g.hashName;
     }
     if (info.assetUrl.empty())
     {
@@ -1002,16 +1305,62 @@ void DownloadWorker()
         return;
     }
 
-    // 完整性只核对 Release 元数据里的 size：截断/续传损坏能发现，
-    // 但等长替换发现不了。可信度只有 HTTPS 一层（见 update.h 头注释）。
+    // 完整性有两层：
+    //   1. size 逐字节核对（上面）——挡得住截断/续传损坏，挡不住等长替换；
+    //   2. SHA-256 比对发布流程上传的 <产物名>.sha256 附件 ——挡得住等长替换。
+    // 附件是后来才加的可选产物：老版本发布没有它，此时只记 WARN 并继续，
+    // 否则老用户会永久卡在「校验失败」上（向后兼容）。
+    bool hashVerified = false;
+    if (!hashUrl.empty())
+    {
+        std::string expectHex, why;
+        if (FetchPublishedSha256(hashUrl, expectHex, why))
+        {
+            std::string calcErr;
+            const std::string actualHex = FileSha256Hex(dest, calcErr);
+            if (actualHex.empty())
+            {
+                // 本地算不出来（文件被占用/读取失败）同样不能装：校验做不成就等于没校验
+                DeleteFileW(dest.c_str());
+                SetDownloadError("更新包校验失败：无法计算本地文件的 SHA-256（" +
+                                 calcErr + "），已放弃安装。请从 GitHub Releases 重新下载。");
+                return;
+            }
+            if (actualHex != expectHex)
+            {
+                DeleteFileW(dest.c_str());
+                LOG_ERR(L"更新包 SHA-256 不一致, 发布 %s, 本地 %s, 文件 %s",
+                        W(expectHex).c_str(), W(actualHex).c_str(), dest.c_str());
+                SetDownloadError("更新包校验失败：SHA-256 与发布信息不一致，已放弃安装。"
+                                 "请从 GitHub Releases 重新下载。");
+                return;
+            }
+            hashVerified = true;
+            LOG_INFO(L"更新包 SHA-256 校验通过: %s", W(actualHex).c_str());
+        }
+        else
+        {
+            // 附件在 Release 里但没下下来/内容不认识：仍然放行（与老版本发布同策略），
+            // 但必须留痕，且后续文案不得声称「已验证」
+            LOG_WARN(L"未能获取发布信息中的 SHA-256 附件(%s), 仅按 size 校验继续: %s",
+                     W(why).c_str(), W(hashName).c_str());
+        }
+    }
+    else
+    {
+        LOG_WARN(L"该发布未提供 SHA-256 校验附件(%s), 仅按 size 校验继续",
+                 W(info.assetName).c_str());
+    }
+
     {
         std::lock_guard<std::mutex> lk(g.mtx);
         g.newFile = dest;
         g.state = Update::State::Ready;
         g.failRetryDownload = false;
     }
-    LOG_INFO(L"新版本已下载: %s (%s)", W(info.assetName).c_str(),
-             W(FormatBytes(res.bytes)).c_str());
+    LOG_INFO(L"新版本已下载: %s (%s)%s", W(info.assetName).c_str(),
+             W(FormatBytes(res.bytes)).c_str(),
+             hashVerified ? L", SHA-256 已核对" : L", 未核对 SHA-256");
 }
 
 }   // namespace
