@@ -16,16 +16,19 @@
 #include <algorithm>
 #include <cstdio>
 #include <cstring>
+#include <vector>
 
 namespace
 {
 
 // 按下到抬起的位移小于该值（物理像素）即判定为"单击" -> 整屏
 constexpr int   kClickSlopPx = 6;
+// 选区二次调整：手柄命中半径（窗口像素，随 dpi 缩放）与选区最小尺寸
+constexpr int   kGripHitPx   = 6;
+constexpr int   kSelMinPx    = 8;
 // 选区外的压暗系数（越小越暗）
 constexpr float kDimFactor   = 0.42f;
 constexpr int   kBorderPx    = 2;
-constexpr int   kHandlePx    = 10;
 constexpr int   kLabelPadX   = 8;
 constexpr int   kLabelPadY   = 5;
 constexpr int   kFontPx      = 14;
@@ -38,12 +41,21 @@ const wchar_t   kHintText[]  = L"移动鼠标选中窗口 · 单击截取窗口 
 const wchar_t   kHintTextLegacy[] = L"按住左键拖出区域 · 单击截全屏 · 方向键微调(Shift=10px) · 回车确认 · Esc 取消";
 // 选区确认、快捷操作栏出现后：遮罩仍覆盖全屏，必须给出明确出口与键位，
 // 否则用户容易以为程序卡住（此时上一条操作说明已被选区内容覆盖）
-const wchar_t   kHintTextConfirm[] = L"选择下方操作：复制 / 保存 / 另存为 / 标注 / 文字识别 / 分享 · 回车 = 复制 · Esc = 取消";
+const wchar_t   kHintTextConfirm[] = L"拖四角/四边调整大小 · 拖选区内部移动 · 方向键微调(Shift=10px) · 选择下方操作：复制 / 保存 / 另存为 / 标注 / 文字识别 / 分享 · 回车 = 复制 · Esc = 取消";
+// 区域录制（无操作栏）确认态：唯一的出口是回车/双击，必须写清楚
+const wchar_t   kHintTextAdjust[] = L"拖四角/四边调整大小 · 拖选区内部移动 · 方向键微调(Shift=10px) · 回车或双击选区内部确认 · Esc 取消";
+// 打码模式：此时 Esc / 右键只取消打码（不结束整次截图），键位与普通操作栏不同，
+// 必须换一套文案，否则用户会以为按 Esc 整张截图就没了
+const wchar_t   kHintTextMosaic[] = L"打码模式：在选区内按住左键拖出矩形，松手即打码（可连续多块）· 完成 = 保留结果 · 撤销 = 撤回最近一块 · 取消 / Esc / 右键 = 丢弃本次全部打码 · 回车 = 完成";
+// 选区锁定态（标注 / 打码之后）：编辑结果与当前选区尺寸绑定，再拖选区就会错位。
+// 必须明确告诉用户「已经不能再改」，否则拖动无效只会被当成程序卡住；
+// 同时给出解锁出口（U 键），解锁会丢弃编辑结果，属于用户显式选择
+const wchar_t   kHintTextLocked[] = L"选区已锁定（标注 / 打码结果与当前选区绑定）· 按 U 键解锁后可重新调整（会丢弃编辑）· 选择下方操作：复制 / 保存 / 另存为 / 标注 / 文字识别 / 分享 · 回车 = 复制 · Esc = 取消";
 
 // Esc 兜底轮询定时器：遮罩失焦后 WM_KEYDOWN 收不到 Esc，靠它保证任何焦点状态下都能取消
 constexpr UINT_PTR kEscTimerId = 1;
 constexpr UINT     kEscTimerMs = 50;
-// 非主显示器没有底图（App 只捕获主显示器），其区域填这个色，观感与压暗一致
+// 底图合成失败时的兜底色（正常多屏下每个显示器都有画面，不会用到）
 constexpr COLORREF kOffscreenBg = RGB(14, 16, 20);
 
 constexpr COLORREF kAccent  = RGB(52, 102, 252);   // 与 UI 主题 Accent 同色
@@ -59,16 +71,26 @@ constexpr COLORREF kBarBg     = RGB(24, 27, 34);
 constexpr COLORREF kBarBorder = RGB(62, 68, 82);
 constexpr COLORREF kBarBtnBg  = RGB(40, 44, 54);
 
+// 打码（马赛克）：块大小按选区显示尺寸自适应，约 max(8, min(选宽,选高)/40) 显示像素。
+// 太小看不出打码效果，太大丢失位置感
+constexpr int kMosaicMinBlockPx = 8;
+constexpr int kMosaicBlockDiv   = 40;
+
 struct SnipCtx
 {
     HWND  hwnd = nullptr;
     int   winW = 0, winH = 0;      // 遮罩窗口尺寸（覆盖整个虚拟屏的物理像素）
     // 遮罩窗口在屏幕上的原点（虚拟屏左上角）：客户区坐标 + 该原点 = 屏幕坐标
     int   originX = 0, originY = 0;
-    // 主显示器在「窗口坐标系」中的位置与尺寸：只有这块区域有帧底图，
-    // 选区必须夹在它内部，坐标换算也只在这块区域内做
+    // 有底图的矩形在「窗口坐标系」中的位置与尺寸。单显示器时它就是整个窗口；
+    // 多屏合成成功后它变成整个虚拟屏（映射退化为恒等）。选区夹取与坐标换算都用它
     int   monX = 0, monY = 0, monW = 0, monH = 0;
     UINT  frameW = 0, frameH = 0;  // 底图尺寸
+    // 主显示器在遮罩窗口坐标系中的矩形，以及调用方原帧的尺寸。
+    // 多屏时底图是「虚拟屏合成图」（frameW/H = 整个虚拟屏），选区坐标属于合成图；
+    // 区域录制要拿主显示器捕获帧里的裁剪矩形，必须用这两个值换算回去
+    RECT  primRect{};
+    UINT  primFrameW = 0, primFrameH = 0;
     int   dpi = 96;
 
     HDC     hdcFrame = nullptr, hdcDim = nullptr, hdcWork = nullptr;
@@ -91,11 +113,40 @@ struct SnipCtx
     POINT ptDown{}, ptNow{};
     RECT  sel{};
 
+    // ---- 选区二次调整（松手后仍可拖动四角/四边/整体）----
+    // 原行为是松手即定死选区，只能 Esc 重来。现在松手后进入「可调整态」：
+    // 八个手柄拖缩放、选区内部拖整体平移，操作栏照常显示。
+    enum class Grip
+    {
+        None = 0,
+        Left, Right, Top, Bottom,       // 四条边
+        TopLeft, TopRight, BottomLeft, BottomRight,  // 四个角
+        Move,                            // 选区内部：整体平移
+    };
+    // 选区锁定：进入标注/打码等编辑流程后，选区尺寸与位置必须冻结。
+    // 否则用户回来拖一下手柄，之前烧进帧缓冲的标注图形就与选区错位
+    //（虽然 DropAnnotation 会还原像素，但用户看到的是「刚画的图全没了」）。
+    // 锁定期间不画手柄、不改指针形状、所有缩放/平移入口直接拒绝
+    bool  lockSelection = false;
+    bool  resizing   = false;        // 正在拖手柄/整体平移
+    Grip  resizeGrip = Grip::None;
+    RECT  selDown{};                 // 按下瞬间的选区（缩放时以此为准，避免累积误差）
+    POINT resizeDown{};
+    Grip  hoverGrip  = Grip::None;   // 光标下的手柄（用于改鼠标指针）
+    int   gripPx     = 8;            // 手柄边长（窗口像素，随 dpi 在初始化时放大）
+    // 确认态下在选区外按下：只有拖起来才重新框选（单击不动就保留现有选区，
+    // 否则想点空白处收起分享菜单时会误清掉调好的选区）
+    bool  pendingReselect = false;
+
     // ---- 快捷操作栏 ----
     // 松手后不立即结束：保留遮罩与选区，在选区右下角显示一排按钮，
     // 用户点按钮才返回对应动作（× = 取消）。区域录制不启用。
     bool actionBar = false;
     bool confirmed = false;          // 选区已确认，正在操作快捷栏
+    // 松手后选区仍可调整（拖四角/四边缩放、拖内部平移）。
+    // 截图流程（actionBar）松手即进入该态，操作栏照常显示；
+    // 区域录制不显示操作栏，松手后同样停在这里，等回车/双击/右键确认
+    bool resizable = false;
     SnipAction action = SnipAction::None;
     // 标注：点「标注」后隐藏遮罩、跑标注编辑器，完成后把标注图写回帧缓冲
     // 并重新显示操作栏，让用户继续选复制 / 保存 / 另存为。
@@ -103,6 +154,8 @@ struct SnipCtx
     bool pendingAnnotate = false;
     bool annotated = false;
     ImageBGRA edited;
+    RECT annotFrameRect{};           // 标注结果烧进帧缓冲时占据的帧像素矩形
+    const ImageBGRA* srcFrame = nullptr;  // 原始帧（未标注版），改动选区时用来还原像素
     AnnotateStyle* annotStyle = nullptr;   // 标注样式（由调用方持有并持久化）
     BYTE* frameBits = nullptr;             // 帧 DIB 的像素首地址（标注时裁剪取像素）
     bool shareOpen = false;          // “分享”子菜单是否展开
@@ -110,11 +163,35 @@ struct SnipCtx
     struct BarLayout
     {
         RECT panel{};
-        RECT copy{}, save{}, saveAs{}, annotate{}, ocr{}, share{}, close{};
+        RECT copy{}, save{}, saveAs{}, mosaic{}, annotate{}, ocr{}, share{}, pin{}, close{};
         RECT sharePanel{};
         RECT wechat{}, qq{};
         bool valid = false;
     } bar;
+
+    // ---- 打码（马赛克）----
+    // 点「打码」后不关遮罩，就地进入打码模式：在选区内拖矩形，松手即像素化。
+    // 打码作用在帧像素上（frameBits + c.edited 两条数据路径），遮罩只是显示结果。
+    bool mosaicMode    = false;      // 是否处于打码模式
+    bool mosaicDragging = false;     // 打码模式下正在拖矩形
+    POINT mosaicDown{};              // 拖矩形起点（客户区坐标）
+    RECT  mosaicRect{};              // 拖动中的预览矩形（客户区坐标，已夹在选区内）
+    bool  mosaicHasRect = false;     // 预览矩形是否有效（位移为 0 时不画）
+    int   mosaicHover  = -1;         // 打码工具栏的悬停按钮（BarHit 值）
+    // 每块打码的撤销记录：只存该矩形在帧里的原始像素，绝不整帧拷贝。
+    // 取消 = 依次撤销本模式内的所有块（栈底即进入打码模式前的样子）
+    struct MosaicPatch
+    {
+        RECT rect{};                 // 帧像素矩形（右/下不含）
+        std::vector<BYTE> pixels;    // rect 范围内的原始 BGRA（行紧凑，无 padding）
+    };
+    std::vector<MosaicPatch> mosaicPatches;
+    struct MosaicLayout
+    {
+        RECT panel{};
+        RECT done{}, undo{}, cancel{};
+        bool valid = false;
+    } mosaicBar;
 
     bool done = false;
     bool canceled = false;
@@ -255,8 +332,8 @@ HWND TopWindowAtPoint(POINT pt, RECT& rect)
 }
 
 // 遮罩坐标 -> 帧像素坐标。
-// 底图只对应主显示器那块矩形（单显示器时 monX/monY=0 且 monW/monH=winW/winH，与原逻辑等价），
-// 故先减掉该矩形原点，再按该矩形的比例换算
+// 底图对应 monX/monY/monW/monH 这块矩形（单显示器时就是整个窗口；多屏合成后是整个虚拟屏，
+// 比例退化为 1），故先减掉该矩形原点，再按该矩形的比例换算
 int ToFrameX(const SnipCtx& c, int x)
 {
     if (c.monW <= 0) return 0;
@@ -295,7 +372,7 @@ void UpdateSel(SnipCtx& c)
     int x1 = c.ptDown.x > c.ptNow.x ? c.ptDown.x : c.ptNow.x;
     int y0 = c.ptDown.y < c.ptNow.y ? c.ptDown.y : c.ptNow.y;
     int y1 = c.ptDown.y > c.ptNow.y ? c.ptDown.y : c.ptNow.y;
-    // 夹到主显示器矩形内：落在其他显示器上的部分没有底图，不能进选区
+    // 夹到有底图的矩形内：合成失败时那里没有画面，不能进选区
     x0 = ClampI(x0, c.monX, c.monX + c.monW);
     x1 = ClampI(x1, c.monX, c.monX + c.monW);
     y0 = ClampI(y0, c.monY, c.monY + c.monH);
@@ -305,6 +382,184 @@ void UpdateSel(SnipCtx& c)
     if (x0 >= x1) x0 = x1 - 1;
     if (y0 >= y1) y0 = y1 - 1;
     c.sel = RECT{ x0, y0, x1, y1 };
+}
+
+// ---------------------------------------------------------------------------
+// 选区二次调整：八个手柄的几何、命中测试与缩放
+// ---------------------------------------------------------------------------
+using Grip = SnipCtx::Grip;
+
+int GripVisualPx(const SnipCtx& c)
+{
+    return c.gripPx > 0 ? c.gripPx : 8;
+}
+
+// 该手柄在当前选区尺寸下是否可用：选区太窄/太矮时收起对应的边手柄，
+// 否则边手柄会和角手柄叠在一起，鼠标永远只能命中角。
+// 绘制与命中测试共用它，保证"看得见的一定点得到"
+bool GripUsable(const SnipCtx& c, Grip g)
+{
+    if (g == Grip::None)
+        return false;
+    if (g == Grip::Move)
+        return true;
+    const int vis = GripVisualPx(c);
+    const int w = c.sel.right - c.sel.left;
+    const int h = c.sel.bottom - c.sel.top;
+    switch (g)
+    {
+    case Grip::Left:
+    case Grip::Right:
+        return h > vis * 3;
+    case Grip::Top:
+    case Grip::Bottom:
+        return w > vis * 3;
+    default:
+        return true;
+    }
+}
+
+// 手柄中心（遮罩客户区坐标）：角手柄在角点，边手柄在边中点
+POINT GripCenter(const SnipCtx& c, Grip g)
+{
+    const RECT& s = c.sel;
+    const int mx = (s.left + s.right) / 2;
+    const int my = (s.top + s.bottom) / 2;
+    switch (g)
+    {
+    case Grip::Left:        return POINT{ s.left, my };
+    case Grip::Right:       return POINT{ s.right, my };
+    case Grip::Top:         return POINT{ mx, s.top };
+    case Grip::Bottom:      return POINT{ mx, s.bottom };
+    case Grip::TopLeft:     return POINT{ s.left, s.top };
+    case Grip::TopRight:    return POINT{ s.right, s.top };
+    case Grip::BottomLeft:  return POINT{ s.left, s.bottom };
+    case Grip::BottomRight: return POINT{ s.right, s.bottom };
+    default:                return POINT{ mx, my };
+    }
+}
+
+// 命中：角 -> 边 -> 选区内部（整体平移）。命中框比手柄本身略大，方便抓取
+Grip HitGrip(const SnipCtx& c, POINT pt)
+{
+    if (!c.hasSel || c.lockSelection)
+        return Grip::None;   // 锁定后手柄与平移都不再命中，光标也回十字
+    const int he = std::max(MulDiv(kGripHitPx, c.dpi, 96), GripVisualPx(c) / 2 + 2);
+    static const Grip kOrder[8] = {
+        Grip::TopLeft, Grip::TopRight, Grip::BottomLeft, Grip::BottomRight,
+        Grip::Left, Grip::Right, Grip::Top, Grip::Bottom,
+    };
+    for (Grip g : kOrder)
+    {
+        if (!GripUsable(c, g))
+            continue;
+        const POINT gc = GripCenter(c, g);
+        if (pt.x >= gc.x - he && pt.x <= gc.x + he &&
+            pt.y >= gc.y - he && pt.y <= gc.y + he)
+            return g;
+    }
+    if (PtInRect(&c.sel, pt))
+        return Grip::Move;
+    return Grip::None;
+}
+
+HCURSOR LoadCursorForGrip(Grip g)
+{
+    LPCWSTR name = IDC_CROSS;
+    switch (g)
+    {
+    case Grip::Left:
+    case Grip::Right:
+        name = IDC_SIZEWE;
+        break;
+    case Grip::Top:
+    case Grip::Bottom:
+        name = IDC_SIZENS;
+        break;
+    case Grip::TopLeft:
+    case Grip::BottomRight:
+        name = IDC_SIZENWSE;
+        break;
+    case Grip::TopRight:
+    case Grip::BottomLeft:
+        name = IDC_SIZENESW;
+        break;
+    case Grip::Move:
+        name = IDC_SIZEALL;
+        break;
+    default:
+        break;
+    }
+    return LoadCursorW(nullptr, name);
+}
+
+void RestoreFrameRegion(SnipCtx& c, const RECT& fr);
+void RebuildDim(SnipCtx& c);
+
+// 选区几何变了：之前烧进帧缓冲的标注结果与选区已经不对应，必须丢弃并从原始帧
+// 还原像素（否则用户看到的是"标注跑到别处去了"或输出里留着错位的图形）
+void DropAnnotation(SnipCtx& c)
+{
+    if (!c.annotated)
+        return;
+    const RECT fr = c.annotFrameRect;
+    c.annotated = false;
+    c.edited.Clear();
+    if (fr.right > fr.left && fr.bottom > fr.top)
+    {
+        RestoreFrameRegion(c, fr);
+        RebuildDim(c);
+    }
+    LOG_INFO(L"框选: 选区已改动，丢弃上一次的标注结果");
+}
+
+// 按手柄方向把选区拉出 (dx,dy)。base 是按下瞬间的矩形（键盘微调时传当前选区），
+// 一律夹进有底图的矩形并保证不小于最小尺寸；不翻转（拉过头就停住），行为可预测
+void ResizeSelection(SnipCtx& c, const RECT& base, Grip g, int dx, int dy)
+{
+    if (!c.hasSel || g == Grip::None || c.lockSelection)
+        return;   // 选区已锁定（标注/打码之后）：任何缩放与平移都不生效
+    const int minW = MulDiv(kSelMinPx, c.dpi, 96);
+    const int minH = minW;
+    const int monL = c.monX, monT = c.monY;
+    const int monR = c.monX + c.monW, monB = c.monY + c.monH;
+
+    int l = base.left, t = base.top, r = base.right, b = base.bottom;
+    if (g == Grip::Move)
+    {
+        // 整体平移：尺寸不变，撞到显示器边界就停住
+        const int w = base.right - base.left;
+        const int h = base.bottom - base.top;
+        const int maxX = (monR - w > monL) ? monR - w : monL;
+        const int maxY = (monB - h > monT) ? monB - h : monT;
+        l = ClampI(base.left + dx, monL, maxX);
+        t = ClampI(base.top  + dy, monT, maxY);
+        r = l + w;
+        b = t + h;
+    }
+    else
+    {
+        if (g == Grip::Left || g == Grip::TopLeft || g == Grip::BottomLeft)
+            l = ClampI(base.left + dx, monL, base.right - minW);
+        if (g == Grip::Right || g == Grip::TopRight || g == Grip::BottomRight)
+            r = ClampI(base.right + dx, base.left + minW, monR);
+        if (g == Grip::Top || g == Grip::TopLeft || g == Grip::TopRight)
+            t = ClampI(base.top + dy, monT, base.bottom - minH);
+        if (g == Grip::Bottom || g == Grip::BottomLeft || g == Grip::BottomRight)
+            b = ClampI(base.bottom + dy, base.top + minH, monB);
+    }
+    if (r - l < minW) r = l + minW;
+    if (b - t < minH) b = t + minH;
+    if (r > monR) { r = monR; l = r - minW; }
+    if (b > monB) { b = monB; t = b - minH; }
+
+    const RECT next{ l, t, r, b };
+    if (EqualRect(&next, &c.sel))
+        return;
+    c.sel    = next;
+    c.hasSel = true;
+    c.full   = false;
+    DropAnnotation(c);
 }
 
 // ---------------------------------------------------------------------------
@@ -321,10 +576,10 @@ void DrawTextBox(HDC dc, HFONT font, const wchar_t* text, int boxX, int boxY,
     DrawTextW(dc, text, -1, &tr, DT_CALCRECT | DT_SINGLELINE);
     int bw = (tr.right - tr.left) + kLabelPadX * 2;
     int bh = (tr.bottom - tr.top) + kLabelPadY * 2;
-    // 居中基准取有底图的主显示器矩形：多屏时虚拟屏中心可能落在没画面的那一屏
+    // 居中基准取有底图的矩形（多屏合成失败时才可能与虚拟屏中心不同）
     if (centerX)
         boxX = c.monX + (c.monW - bw) / 2;
-    // boxY 仍按窗口绝对坐标传入，只把结果夹进主显示器矩形
+    // boxY 仍按窗口绝对坐标传入，只把结果夹进有底图的矩形
     int bx = ClampI(boxX, c.monX + 4,
                     (c.monW - 4 - bw > 4) ? c.monX + c.monW - 4 - bw : c.monX + 4);
     int by = ClampI(boxY, c.monY + 4,
@@ -354,8 +609,29 @@ void RestoreRegion(HDC dc, const SnipCtx& c, const RECT& r)
     StretchBlt(dc, r.left, r.top, dw, dh, c.hdcFrame, fx, fy, fw, fh, SRCCOPY);
 }
 
-// 重建「压暗底图」：帧 DIB -> 主显示器矩形拉伸 -> 逐通道乘压暗系数。
+// 重建「压暗底图」：帧 DIB -> 有底图的矩形拉伸 -> 逐通道乘压暗系数。
 // 初始化时算一次；标注改写了帧 DIB 之后必须重跑，否则遮罩上的标注结果是旧的
+// 把帧 DIB 的某个帧像素矩形恢复成「原始帧」的像素（丢弃标注时用）
+void RestoreFrameRegion(SnipCtx& c, const RECT& fr)
+{
+    if (!c.frameBits || !c.srcFrame || !c.srcFrame->Valid())
+        return;
+    const ImageBGRA& src = *c.srcFrame;
+    const int x0 = ClampI(fr.left, 0, (int)src.w);
+    const int x1 = ClampI(fr.right, 0, (int)src.w);
+    const int y0 = ClampI(fr.top, 0, (int)src.h);
+    const int y1 = ClampI(fr.bottom, 0, (int)src.h);
+    if (x1 <= x0 || y1 <= y0)
+        return;
+    const size_t rowBytes = (size_t)(x1 - x0) * 4;
+    for (int y = y0; y < y1; ++y)
+    {
+        const BYTE* s = src.pixels.data() + (size_t)y * src.Stride() + (size_t)x0 * 4;
+        BYTE* d = c.frameBits + (size_t)y * (size_t)c.frameW * 4 + (size_t)x0 * 4;
+        memcpy(d, s, rowBytes);
+    }
+}
+
 void RebuildDim(SnipCtx& c)
 {
     if (!c.hdcDim || !c.hdcFrame)
@@ -404,10 +680,16 @@ enum BarHit
     BarCopy = 0,
     BarSave,
     BarSaveAs,
+    BarMosaic,     // 打码：进入就地打码模式（不关闭遮罩）
     BarAnnotate,
     BarOcr,
     BarShare,
+    BarPin,        // 贴图：把选区做成置顶小窗
     BarClose,
+    // 打码模式小工具栏的按钮：与操作栏共用 HitBarHover，但矩形来自 c.mosaicBar
+    BarMosaicDone,
+    BarMosaicUndo,
+    BarMosaicCancel,
     BarWeChat,
     BarQQ,
 };
@@ -447,18 +729,24 @@ void LayoutActionBar(SnipCtx& c)
         return w < minW ? minW : w;
     };
 
-    const int wCopy   = btnW(L"复制",   BarScale(c, 56));
-    const int wSave   = btnW(L"保存",   BarScale(c, 56));
-    const int wSaveAs = btnW(L"另存为", BarScale(c, 68));
-    const int wAnnot  = btnW(L"标注",   BarScale(c, 56));
+    // 九个按钮的宽度（含「打码」「贴图」）：顺序即绘制/命中顺序
+    const int wCopy   = btnW(L"复制",     BarScale(c, 56));
+    const int wSave   = btnW(L"保存",     BarScale(c, 56));
+    const int wSaveAs = btnW(L"另存为",   BarScale(c, 68));
+    const int wMosaic = btnW(L"打码",     BarScale(c, 56));
+    const int wAnnot  = btnW(L"标注",     BarScale(c, 56));
     const int wOcr    = btnW(L"文字识别", BarScale(c, 84));
-    const int wShare  = btnW(L"分享",   BarScale(c, 56));
-    const int wClose  = btnW(L"×",      BarScale(c, 36));
+    const int wShare  = btnW(L"分享",     BarScale(c, 56));
+    const int wPin    = btnW(L"贴图",     BarScale(c, 56));
+    const int wClose  = btnW(L"×",        BarScale(c, 36));
+    // 一行 9 个按钮：宽度必须把新增的两个也算进去，否则面板比按钮窄，
+    // 靠右钳位后最后一个按钮会顶出面板、点到面板外
     const int barW    = pad * 2 + wCopy + gap + wSave + gap + wSaveAs + gap +
-                        wAnnot + gap + wOcr + gap + wShare + gap + wClose;
+                        wMosaic + gap + wAnnot + gap + wOcr + gap + wShare + gap +
+                        wPin + gap + wClose;
     const int barH   = pad * 2 + btnH;
 
-    // 锚点：拖拽/窗口选区用选区本身；整屏截图用主显示器矩形
+    // 锚点：拖拽/窗口选区用选区本身；整屏截图用有底图的矩形
     RECT anchor{ c.monX, c.monY, c.monX + c.monW, c.monY + c.monH };
     if (!c.full)
         anchor = c.sel;
@@ -482,9 +770,11 @@ void LayoutActionBar(SnipCtx& c)
     c.bar.copy     = RECT{ bx, y + pad, bx + wCopy, y + pad + btnH }; bx += wCopy + gap;
     c.bar.save     = RECT{ bx, y + pad, bx + wSave, y + pad + btnH }; bx += wSave + gap;
     c.bar.saveAs   = RECT{ bx, y + pad, bx + wSaveAs, y + pad + btnH }; bx += wSaveAs + gap;
+    c.bar.mosaic   = RECT{ bx, y + pad, bx + wMosaic, y + pad + btnH }; bx += wMosaic + gap;
     c.bar.annotate = RECT{ bx, y + pad, bx + wAnnot, y + pad + btnH }; bx += wAnnot + gap;
     c.bar.ocr      = RECT{ bx, y + pad, bx + wOcr,  y + pad + btnH }; bx += wOcr + gap;
     c.bar.share    = RECT{ bx, y + pad, bx + wShare, y + pad + btnH }; bx += wShare + gap;
+    c.bar.pin      = RECT{ bx, y + pad, bx + wPin,  y + pad + btnH }; bx += wPin + gap;
     c.bar.close    = RECT{ bx, y + pad, bx + wClose, y + pad + btnH };
 
     // “分享”子菜单：展开时与分享按钮左对齐，下方放不下就翻到上方
@@ -546,9 +836,11 @@ void DrawActionBar(SnipCtx& c, HDC dc)
     DrawBarButton(c, dc, c.bar.copy,     L"复制",     c.barHover == BarCopy);
     DrawBarButton(c, dc, c.bar.save,     L"保存",     c.barHover == BarSave);
     DrawBarButton(c, dc, c.bar.saveAs,   L"另存为",   c.barHover == BarSaveAs);
+    DrawBarButton(c, dc, c.bar.mosaic,   L"打码",     c.barHover == BarMosaic);
     DrawBarButton(c, dc, c.bar.annotate, L"标注",     c.barHover == BarAnnotate);
     DrawBarButton(c, dc, c.bar.ocr,      L"文字识别", c.barHover == BarOcr);
     DrawBarButton(c, dc, c.bar.share,    L"分享",     c.barHover == BarShare || c.shareOpen);
+    DrawBarButton(c, dc, c.bar.pin,      L"贴图",     c.barHover == BarPin);
     DrawBarButton(c, dc, c.bar.close,    L"×",        c.barHover == BarClose);
 
     if (c.shareOpen)
@@ -566,9 +858,11 @@ int HitActionBar(const SnipCtx& c, POINT pt)
     if (PtInRect(&c.bar.copy, pt))     return BarCopy;
     if (PtInRect(&c.bar.save, pt))     return BarSave;
     if (PtInRect(&c.bar.saveAs, pt))   return BarSaveAs;
+    if (PtInRect(&c.bar.mosaic, pt))   return BarMosaic;
     if (PtInRect(&c.bar.annotate, pt)) return BarAnnotate;
     if (PtInRect(&c.bar.ocr, pt))      return BarOcr;
     if (PtInRect(&c.bar.share, pt))    return BarShare;
+    if (PtInRect(&c.bar.pin, pt))      return BarPin;
     if (PtInRect(&c.bar.close, pt))    return BarClose;
     if (c.shareOpen)
     {
@@ -578,8 +872,34 @@ int HitActionBar(const SnipCtx& c, POINT pt)
     return BarNone;
 }
 
+void LayoutMosaicBar(SnipCtx& c);
+
+// 打码小工具栏的命中测试。工具栏可能压在选区内部（选区贴到屏幕底边时会被钳进来），
+// 所以「点在按钮上」必须优先于「点在选区内画矩形」，否则大选区下按钮点不动
+int HitMosaicBar(SnipCtx& c, POINT pt)
+{
+    if (!c.mosaicBar.valid)
+        LayoutMosaicBar(c);   // 兜底：进模式后还没合成过就收到鼠标消息
+    if (!c.mosaicBar.valid)
+        return BarNone;
+    if (PtInRect(&c.mosaicBar.done, pt))        return BarMosaicDone;
+    if (PtInRect(&c.mosaicBar.undo, pt))        return BarMosaicUndo;
+    if (PtInRect(&c.mosaicBar.cancel, pt))      return BarMosaicCancel;
+    return BarNone;
+}
+
 bool UpdateBarHover(SnipCtx& c, POINT pt)
 {
+    // 打码模式的小工具栏独立于操作栏（此时操作栏不显示），命中测试也走它
+    if (c.mosaicMode)
+    {
+        const int hit = HitMosaicBar(c, pt);
+        if (hit == c.mosaicHover)
+            return false;
+        c.mosaicHover = hit;
+        return true;
+    }
+
     const int hit = HitActionBar(c, pt);
     if (hit == c.barHover)
         return false;
@@ -588,6 +908,377 @@ bool UpdateBarHover(SnipCtx& c, POINT pt)
 }
 
 void Compose(SnipCtx& c);   // 定义在下方；点击“分享”展开子菜单后需要立即重绘
+
+// ---------------------------------------------------------------------------
+// 打码（马赛克）：就地像素化，不走外部窗口
+// 数据只有两份：帧 DIB（frameBits，遮罩显示与还原都用它）与 c.edited（最终输出图）。
+// 两条路径必须同步改写，否则会出现「遮罩上看着打码了、存出来还是原图」。
+// ---------------------------------------------------------------------------
+
+// 本模式内已打码的帧矩形并集：写入 c.edited 时只需重铺这一块，
+// 但撤销/取消后必须整块重铺（可能只剩一部分块还在），故记录并集而非单块
+void MosaicUnionRect(const SnipCtx& c, RECT& uni)
+{
+    uni = RECT{ 0, 0, 0, 0 };
+    for (const SnipCtx::MosaicPatch& p : c.mosaicPatches)
+    {
+        if (p.rect.right <= p.rect.left || p.rect.bottom <= p.rect.top)
+            continue;
+        if (uni.right <= uni.left || uni.bottom <= uni.top)
+        {
+            uni = p.rect;
+            continue;
+        }
+        uni.left   = std::min(uni.left, p.rect.left);
+        uni.top    = std::min(uni.top, p.rect.top);
+        uni.right  = std::max(uni.right, p.rect.right);
+        uni.bottom = std::max(uni.bottom, p.rect.bottom);
+    }
+}
+
+// 把帧 DIB 的一段像素拷进 c.edited 的对应位置：打码 / 撤销 / 取消共用同一条路径，
+// 保证「遮罩显示」与「最终输出」永远是同一份像素（edited 就是 FrameRectOf(c) 的裁剪，
+// 故两者只差一个选区原点偏移）
+void MosaicSyncEdited(SnipCtx& c, const RECT& fr)
+{
+    if (!c.frameBits || !c.annotated || !c.edited.Valid())
+        return;
+    const RECT sel = FrameRectOf(c);
+    const int ex0 = ClampI(fr.left   - sel.left, 0, (int)c.edited.w);
+    const int ex1 = ClampI(fr.right  - sel.left, 0, (int)c.edited.w);
+    const int ey0 = ClampI(fr.top    - sel.top,  0, (int)c.edited.h);
+    const int ey1 = ClampI(fr.bottom - sel.top,  0, (int)c.edited.h);
+    if (ex1 <= ex0 || ey1 <= ey0)
+        return;
+    const size_t srcStride = (size_t)c.frameW * 4;
+    const size_t dstStride = c.edited.Stride();
+    const size_t rowBytes  = (size_t)(ex1 - ex0) * 4;
+    const int    sx        = sel.left + ex0;
+    for (int ey = ey0; ey < ey1; ++ey)
+    {
+        const int fy = sel.top + ey;
+        if (fy < 0 || fy >= (int)c.frameH || sx < 0 || sx >= (int)c.frameW)
+            continue;
+        const BYTE* s = c.frameBits + (size_t)fy * srcStride + (size_t)sx * 4;
+        BYTE* d = c.edited.pixels.data() + (size_t)ey * dstStride + (size_t)ex0 * 4;
+        memcpy(d, s, rowBytes);
+    }
+}
+
+// 帧矩形按块大小像素化：块内取平均色（比取左上角像素更均匀，边界不跳），
+// 整块填充。帧是 32bpp top-down BGRA，alpha 必须强制写 255
+// （GDI/位图路径都不保证写 alpha，漏写会让存 PNG 整张透明）
+void MosaicPixels(BYTE* bits, int frameW, int frameH, const RECT& fr, int blockPx)
+{
+    if (!bits || blockPx < 1)
+        return;
+    const int x0 = ClampI(fr.left, 0, frameW);
+    const int x1 = ClampI(fr.right, 0, frameW);
+    const int y0 = ClampI(fr.top, 0, frameH);
+    const int y1 = ClampI(fr.bottom, 0, frameH);
+    if (x1 <= x0 || y1 <= y0)
+        return;
+    const size_t stride = (size_t)frameW * 4;
+
+    for (int by = y0; by < y1; by += blockPx)
+    {
+        const int ye = std::min(by + blockPx, y1);
+        for (int bx = x0; bx < x1; bx += blockPx)
+        {
+            const int xe = std::min(bx + blockPx, x1);
+            unsigned sumB = 0, sumG = 0, sumR = 0;
+            const unsigned n = (unsigned)((xe - bx) * (ye - by));
+            if (n == 0)
+                continue;
+            for (int y = by; y < ye; ++y)
+            {
+                const BYTE* row = bits + (size_t)y * stride + (size_t)bx * 4;
+                for (int x = bx; x < xe; ++x, row += 4)
+                {
+                    sumB += row[0];
+                    sumG += row[1];
+                    sumR += row[2];
+                }
+            }
+            const BYTE avB = (BYTE)(sumB / n);
+            const BYTE avG = (BYTE)(sumG / n);
+            const BYTE avR = (BYTE)(sumR / n);
+            // alpha 一律 255：源帧可能带 0（例如本来就透明的区域），
+            // 不强制写会让存出来的 PNG 整张透明
+            for (int y = by; y < ye; ++y)
+            {
+                BYTE* row = bits + (size_t)y * stride + (size_t)bx * 4;
+                for (int x = bx; x < xe; ++x, row += 4)
+                {
+                    row[0] = avB;
+                    row[1] = avG;
+                    row[2] = avR;
+                    row[3] = 255;
+                }
+            }
+        }
+    }
+}
+
+// 打码块大小（帧像素）：按选区显示尺寸自适应。
+// 选区在屏幕上显示多大，块就占那么多显示像素，缩放后观感一致
+int MosaicBlockPx(const SnipCtx& c)
+{
+    const int sw = c.sel.right - c.sel.left;
+    const int sh = c.sel.bottom - c.sel.top;
+    int block = std::max(kMosaicMinBlockPx,
+                         std::min(sw, sh) / kMosaicBlockDiv);
+    // 显示像素 -> 帧像素（按有底图矩形与帧尺寸的比例换算）
+    if (c.monW > 0 && c.frameW > 0)
+        block = (int)((double)block * c.frameW / c.monW + 0.5);
+    return block < 1 ? 1 : block;
+}
+
+// 应用一块打码：先存原始像素（只存该矩形），再像素化，最后同步 c.edited
+void MosaicApply(SnipCtx& c, const RECT& fr)
+{
+    if (!c.frameBits)
+        return;
+    const int x0 = ClampI(fr.left, 0, (int)c.frameW);
+    const int x1 = ClampI(fr.right, 0, (int)c.frameW);
+    const int y0 = ClampI(fr.top, 0, (int)c.frameH);
+    const int y1 = ClampI(fr.bottom, 0, (int)c.frameH);
+    if (x1 <= x0 || y1 <= y0)
+        return;
+
+    SnipCtx::MosaicPatch patch;
+    patch.rect = RECT{ x0, y0, x1, y1 };
+    const size_t stride   = (size_t)c.frameW * 4;
+    const size_t rowBytes = (size_t)(x1 - x0) * 4;
+    patch.pixels.resize(rowBytes * (size_t)(y1 - y0));
+    for (int y = y0; y < y1; ++y)
+    {
+        const BYTE* s = c.frameBits + (size_t)y * stride + (size_t)x0 * 4;
+        memcpy(patch.pixels.data() + (size_t)(y - y0) * rowBytes, s, rowBytes);
+    }
+
+    MosaicPixels(c.frameBits, (int)c.frameW, (int)c.frameH, patch.rect,
+                 MosaicBlockPx(c));
+    c.mosaicPatches.push_back(std::move(patch));
+    MosaicSyncEdited(c, patch.rect);
+
+    // 帧缓冲已被改写：把这块矩形并进 annotFrameRect（标注结果用的同一个字段）。
+    // 用户之后拖动/缩放选区时 DropAnnotation 要按它从原始帧还原像素，
+    // 否则「遮罩上还留着马赛克、输出却是干净的」——正好与打码丢失相反的那种不一致。
+    // 已有标注时该矩形通常已覆盖整个选区，取并集即可
+    const RECT& pr = c.mosaicPatches.back().rect;
+    if (c.annotFrameRect.right <= c.annotFrameRect.left ||
+        c.annotFrameRect.bottom <= c.annotFrameRect.top)
+    {
+        c.annotFrameRect = pr;
+    }
+    else
+    {
+        c.annotFrameRect.left   = std::min(c.annotFrameRect.left, pr.left);
+        c.annotFrameRect.top    = std::min(c.annotFrameRect.top, pr.top);
+        c.annotFrameRect.right  = std::max(c.annotFrameRect.right, pr.right);
+        c.annotFrameRect.bottom = std::max(c.annotFrameRect.bottom, pr.bottom);
+    }
+}
+
+// 撤销最近一块：把保存的原始像素贴回帧，并同步 c.edited
+void MosaicUndoLast(SnipCtx& c)
+{
+    if (c.mosaicPatches.empty() || !c.frameBits)
+        return;
+    SnipCtx::MosaicPatch patch = std::move(c.mosaicPatches.back());
+    c.mosaicPatches.pop_back();
+    const size_t stride   = (size_t)c.frameW * 4;
+    const size_t rowBytes = (size_t)(patch.rect.right - patch.rect.left) * 4;
+    for (int y = patch.rect.top; y < patch.rect.bottom; ++y)
+    {
+        BYTE* d = c.frameBits + (size_t)y * stride + (size_t)patch.rect.left * 4;
+        memcpy(d, patch.pixels.data() + (size_t)(y - patch.rect.top) * rowBytes,
+               rowBytes);
+    }
+    MosaicSyncEdited(c, patch.rect);
+}
+
+// 取消本模式内的全部打码：从最新一块往回依次还原（栈底即进入模式前的样子）
+void MosaicCancelAll(SnipCtx& c)
+{
+    while (!c.mosaicPatches.empty())
+        MosaicUndoLast(c);
+}
+
+// 拖动预览矩形：夹在选区内（打码只作用于选区内的像素，选外没有意义）
+void MosaicUpdateRect(SnipCtx& c)
+{
+    int x0 = c.mosaicDown.x < c.ptNow.x ? c.mosaicDown.x : c.ptNow.x;
+    int x1 = c.mosaicDown.x > c.ptNow.x ? c.mosaicDown.x : c.ptNow.x;
+    int y0 = c.mosaicDown.y < c.ptNow.y ? c.mosaicDown.y : c.ptNow.y;
+    int y1 = c.mosaicDown.y > c.ptNow.y ? c.mosaicDown.y : c.ptNow.y;
+    x0 = ClampI(x0, c.sel.left, c.sel.right);
+    x1 = ClampI(x1, c.sel.left, c.sel.right);
+    y0 = ClampI(y0, c.sel.top, c.sel.bottom);
+    y1 = ClampI(y1, c.sel.top, c.sel.bottom);
+    if (x1 <= x0) x1 = (x0 + 1 < c.sel.right) ? x0 + 1 : c.sel.right;
+    if (y1 <= y0) y1 = (y0 + 1 < c.sel.bottom) ? y0 + 1 : c.sel.bottom;
+    c.mosaicRect    = RECT{ x0, y0, x1, y1 };
+    c.mosaicHasRect = (x1 > x0 && y1 > y0);
+}
+
+// 打码模式下的小工具栏：完成 / 撤销 / 取消。
+// 位置固定在选区下方（放不下翻到上方），与操作栏同一套钳位规则，窄选区也不会推出去
+void LayoutMosaicBar(SnipCtx& c)
+{
+    c.mosaicBar.valid = false;
+    if (!c.hdcWork)
+        return;
+
+    const int pad    = BarScale(c, kBarPad);
+    const int gap    = BarScale(c, kBarGap);
+    const int btnH   = BarScale(c, kBarBtnH);
+    const int margin = BarScale(c, kBarMargin);
+    const int monR   = c.monX + c.monW;
+    const int monB   = c.monY + c.monH;
+
+    auto btnW = [&](const wchar_t* s, int minW) {
+        const int w = MeasureBarText(c, s) + pad * 2;
+        return w < minW ? minW : w;
+    };
+    const int wDone   = btnW(L"完成", BarScale(c, 56));
+    const int wUndo   = btnW(L"撤销", BarScale(c, 56));
+    const int wCancel = btnW(L"取消", BarScale(c, 56));
+    const int barW = pad * 2 + wDone + gap + wUndo + gap + wCancel;
+    const int barH = pad * 2 + btnH;
+
+    RECT anchor = c.full ? RECT{ c.monX, c.monY, c.monX + c.monW, c.monY + c.monH }
+                         : c.sel;
+    int x = anchor.right - barW - margin;
+    int y = anchor.bottom + margin;
+    if (y + barH > monB - margin)
+    {
+        const int above = anchor.top - barH - margin;
+        y = (above >= c.monY + margin) ? above : (monB - margin - barH);
+    }
+    if (y < c.monY + margin)
+        y = c.monY + margin;
+    const int minX = c.monX + margin;
+    const int maxX = monR - margin - barW;
+    x = ClampI(x, minX, maxX < minX ? minX : maxX);
+
+    c.mosaicBar.panel  = RECT{ x, y, x + barW, y + barH };
+    int bx = x + pad;
+    c.mosaicBar.done   = RECT{ bx, y + pad, bx + wDone, y + pad + btnH }; bx += wDone + gap;
+    c.mosaicBar.undo   = RECT{ bx, y + pad, bx + wUndo, y + pad + btnH }; bx += wUndo + gap;
+    c.mosaicBar.cancel = RECT{ bx, y + pad, bx + wCancel, y + pad + btnH };
+    c.mosaicBar.valid  = true;
+}
+
+void DrawMosaicBar(SnipCtx& c, HDC dc)
+{
+    LayoutMosaicBar(c);
+    if (!c.mosaicBar.valid)
+        return;
+    DrawRoundPanel(dc, c.mosaicBar.panel, BarScale(c, kBarRadius), kBarBg, kBarBorder);
+    // 没有可撤销的块时按钮置灰：避免用户连点后以为撤销没反应
+    const bool canUndo = !c.mosaicPatches.empty();
+    DrawBarButton(c, dc, c.mosaicBar.done,   L"完成", c.mosaicHover == BarMosaicDone);
+    DrawBarButton(c, dc, c.mosaicBar.undo,   L"撤销", canUndo && c.mosaicHover == BarMosaicUndo);
+    DrawBarButton(c, dc, c.mosaicBar.cancel, L"取消", c.mosaicHover == BarMosaicCancel);
+    if (!canUndo)
+    {
+        // 灰化：在按钮上盖一层半透明暗色（DrawBarButton 只有悬停/常态两态）
+        HBRUSH br = CreateSolidBrush(RGB(24, 27, 34));
+        RECT r = c.mosaicBar.undo;
+        InflateRect(&r, -1, -1);
+        FillRect(dc, &r, br);
+        DeleteObject(br);
+        HGDIOBJ oldFont = c.hFont ? SelectObject(dc, c.hFont) : nullptr;
+        SetBkMode(dc, TRANSPARENT);
+        SetTextColor(dc, RGB(120, 126, 140));
+        RECT tr = c.mosaicBar.undo;
+        DrawTextW(dc, L"撤销", -1, &tr, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+        if (oldFont)
+            SelectObject(dc, oldFont);
+    }
+}
+
+// 进入打码模式：先确保 c.edited 存在（之后打码以它为底，不能丢掉之前的标注），
+// 再清掉一切悬停状态（打码模式下不再做窗口识别，也不该留着操作栏的高亮）
+void EnterMosaicMode(SnipCtx& c)
+{
+    if (!c.frameBits)
+        return;
+    if (!c.annotated)
+    {
+        // 第一次打码：按当前选区从帧裁剪出 c.edited，之后的打码都以它为底。
+        // 裁剪失败就不进模式（否则打码结果无处可写，遮罩与输出会脱节）
+        ImageBGRA crop;
+        if (c.srcFrame && CropImage(*c.srcFrame, FrameRectOf(c), crop))
+        {
+            c.edited    = std::move(crop);
+            c.annotated = true;
+        }
+        else
+        {
+            LOG_ERR(L"打码: 选区裁剪失败, 无法进入打码模式");
+            return;
+        }
+    }
+    c.mosaicMode     = true;
+    c.mosaicDragging = false;
+    c.mosaicHasRect  = false;
+    c.mosaicHover    = BarNone;
+    c.barHover       = BarNone;
+    c.hasHover       = false;   // 打码模式下不做窗口识别高亮
+    c.hoverHwnd      = nullptr;
+    c.shareOpen      = false;
+    c.hoverGrip      = Grip::None;
+    c.mosaicBar.valid = false;
+    LayoutMosaicBar(c);   // 先把小工具栏摆好：第一次点击就要能命中按钮
+    LOG_INFO(L"打码: 进入打码模式 (块大小 %d px)", MosaicBlockPx(c));
+    Compose(c);
+}
+
+// 退出打码模式：keep = true 保留打码结果（完成），false 丢弃本次全部修改（取消）。
+// 退出后回到普通快捷操作栏，保存/复制/另存为/文字识别/分享 用的都是打码后的图
+void ExitMosaicMode(SnipCtx& c, bool keep)
+{
+    if (!c.mosaicMode)
+        return;
+    // 打码是就地改像素（与标注结果写进同一份帧缓冲），保留时同样要冻结选区
+    const bool hadEdits = !c.mosaicPatches.empty();
+    if (c.mosaicDragging)
+    {
+        c.mosaicDragging = false;
+        ReleaseCapture();
+    }
+    if (!keep)
+    {
+        // 先记下并集再逐块还原：撤销后 blocks 清空，就没法知道哪些区域被动过了。
+        // 取消必须让 c.edited 与 frameBits 一致，故还原完按并集整块重铺一次
+        RECT uni{};
+        MosaicUnionRect(c, uni);
+        MosaicCancelAll(c);   // 逐块还原帧像素，并同步 c.edited
+        MosaicSyncEdited(c, uni);
+    }
+    // 撤销缓冲立即释放，不跨模式累积（每块可能几十 KB，连续打码很容易涨）
+    std::vector<SnipCtx::MosaicPatch>().swap(c.mosaicPatches);
+    c.mosaicMode    = false;
+    c.mosaicHasRect = false;
+    c.mosaicHover   = BarNone;
+    c.barHover      = BarNone;
+    c.hasHover      = false;
+    c.hoverHwnd     = nullptr;
+    c.hoverGrip     = Grip::None;
+    c.escArmed      = false;   // Esc 退出后要等按键抬起，防止兜底定时器立刻取消整次截图
+    if (keep && hadEdits)
+    {
+        c.lockSelection = true;   // 打码结果已落在帧上，选区不能再动
+        c.hoverGrip     = Grip::None;
+    }
+    // 帧已被打码改写，压暗层与选区还原都从帧取样，必须重建后再合成
+    RebuildDim(c);
+    Compose(c);
+    LOG_INFO(L"打码: 退出打码模式 (保留=%d)", keep ? 1 : 0);
+}
 
 // 结束一次拖拽/单击：确定选区，然后按是否启用快捷操作栏决定立即返回还是停在操作栏。
 // 鼠标松开与（快捷操作栏模式下的）回车确认共用，避免两条入口出现行为差异。
@@ -623,21 +1314,34 @@ void FinishSelection(SnipCtx& c)
     if (c.actionBar)
     {
         // 松手后保留遮罩与选区，改为显示快捷操作栏。
-        // 整屏也把选区设为整个主显示器，这样画面恢复原亮度、工具栏有明确锚点。
+        // 整屏也把选区设为整块底图，这样画面恢复原亮度、工具栏有明确锚点。
         if (c.full)
         {
             c.sel = RECT{ c.monX, c.monY, c.monX + c.monW, c.monY + c.monH };
             c.hasSel = true;
         }
         c.confirmed = true;
+        c.resizable = true;      // 操作栏显示期间选区仍可拖手柄调整
         c.hasHover  = false;
         c.shareOpen = false;
         c.barHover  = BarNone;
+        c.hoverGrip = Grip::None;
         Compose(c);
     }
     else
     {
-        c.done = true;
+        // 区域录制等：松手不立即返回，停在可调整态，等回车 / 双击 / 右键确认。
+        // 这样"框小了/框偏了"不用整轮重来（原行为是松手即定死，只能 Esc 重来）
+        if (c.full)
+        {
+            c.sel = RECT{ c.monX, c.monY, c.monX + c.monW, c.monY + c.monH };
+            c.hasSel = true;
+        }
+        c.confirmed = true;
+        c.resizable = true;
+        c.hasHover  = false;
+        c.hoverGrip = Grip::None;
+        Compose(c);
     }
 }
 
@@ -656,6 +1360,10 @@ void HandleBarClick(SnipCtx& c, int hit)
     case BarSaveAs:
         c.action = SnipAction::SaveAs;
         c.done   = true;
+        break;
+    case BarMosaic:
+        // 不立即结束、也不开外部窗口：就地进入打码模式，遮罩与选区保持不变
+        EnterMosaicMode(c);
         break;
     case BarAnnotate:
         // 不立即结束：先隐藏遮罩进标注编辑器，完成后回来重新显示操作栏
@@ -677,6 +1385,22 @@ void HandleBarClick(SnipCtx& c, int hit)
     case BarQQ:
         c.action = SnipAction::ShareQQ;
         c.done   = true;
+        break;
+    case BarPin:
+        // 贴图：把选区做成置顶小窗（由调用方实现），与复制/保存同样走 c.action
+        c.action = SnipAction::Pin;
+        c.done   = true;
+        break;
+    case BarMosaicDone:
+        ExitMosaicMode(c, true);
+        break;
+    case BarMosaicUndo:
+        MosaicUndoLast(c);
+        RebuildDim(c);
+        Compose(c);
+        break;
+    case BarMosaicCancel:
+        ExitMosaicMode(c, false);
         break;
     case BarClose:
         c.canceled = true;
@@ -704,18 +1428,34 @@ void Compose(SnipCtx& c)
         // 3) 边框
         DrawAccentBorder(dc, s);
 
-        // 4) 四角标记：仅靠 2px 边框在大屏上容易被忽略，角标提供第二重视觉线索
-        HBRUSH solid = CreateSolidBrush(kAccent);
-        const int hs = kHandlePx * c.dpi / 96 + 1;
-        const RECT corners[4] = {
-            RECT{ s.left, s.top, s.left + hs, s.top + hs },
-            RECT{ s.right - hs, s.top, s.right, s.top + hs },
-            RECT{ s.left, s.bottom - hs, s.left + hs, s.bottom },
-            RECT{ s.right - hs, s.bottom - hs, s.right, s.bottom },
-        };
-        for (int i = 0; i < 4; ++i)
-            FillRect(dc, &corners[i], solid);
-        DeleteObject(solid);
+        // 4) 八个手柄：四角 + 四边中点，提示「这里可以拖」。仅靠 2px 边框在大屏上
+        //    容易被忽略，手柄同时提供视觉线索与命中区域（命中测试走 HitGrip）。
+        //    选区一旦可调整（含确认态）就常驻显示，用户才知道还能改。
+        //    打码模式下选区被冻结（手柄不可拖），画出来会误导，故不画；
+        //    标注过之后同理（lockSelection），否则用户会以为还能改
+        if (!c.mosaicMode && !c.lockSelection) {
+            const int vis = GripVisualPx(c);
+            const int hs  = vis / 2 + 1;
+            HBRUSH solid = CreateSolidBrush(kAccent);
+            HPEN   pen   = CreatePen(PS_SOLID, 1, RGB(255, 255, 255));
+            HGDIOBJ oldBr  = SelectObject(dc, solid);
+            HGDIOBJ oldPen = SelectObject(dc, pen);
+            static const Grip kDrawOrder[8] = {
+                Grip::Left, Grip::Right, Grip::Top, Grip::Bottom,
+                Grip::TopLeft, Grip::TopRight, Grip::BottomLeft, Grip::BottomRight,
+            };
+            for (Grip g : kDrawOrder)
+            {
+                if (!GripUsable(c, g))
+                    continue;
+                const POINT gc = GripCenter(c, g);
+                Rectangle(dc, gc.x - hs, gc.y - hs, gc.x + hs + 1, gc.y + hs + 1);
+            }
+            SelectObject(dc, oldPen);
+            SelectObject(dc, oldBr);
+            DeleteObject(pen);
+            DeleteObject(solid);
+        }
 
         // 5) 尺寸标签（显示最终输出的像素尺寸）
         const RECT fr = FrameRectOf(c);
@@ -727,8 +1467,9 @@ void Compose(SnipCtx& c)
         DrawTextBox(dc, c.hFont, text, s.left, ly, c);
 
         // 6) 放大镜：光标附近 8 倍像素，便于把边框对齐到窗口边缘。
-        // 选区确认后不再需要，且快捷操作栏会占用光标附近的空间
-        if (!c.confirmed)
+        // 选区确认后不再需要，但拖动手柄缩放时又需要它来精确对齐，
+        // 故确认态下仅在 resizing 期间显示（快捷操作栏占用光标附近空间，不动时不画）
+        if (!c.confirmed || c.resizing)
         {
             const int scale = c.dpi / 96;
             const int magPx = 144 * (scale > 0 ? scale : 1);
@@ -786,19 +1527,45 @@ void Compose(SnipCtx& c)
         }
 
         // 尚未框选：顶部给出操作说明，避免用户面对全屏遮罩不知所措。
-        // 提示画在有底图的主显示器顶部，多屏时才不会飘到没画面那一侧
+        // 提示画在有底图区域的顶部，多屏时才不会飘到没画面那一侧
         DrawTextBox(dc, c.hFont, c.pickWindow ? kHintText : kHintTextLegacy,
                     0, c.monY + kHintTop * c.dpi / 96, c, true);
     }
 
     // 选区确认后顶部操作说明不再走上面的 else 分支（hasSel = true），
     // 而操作栏只有按钮文字；补一条与当前键位对应的提示，避免用户卡在模态遮罩里
-    if (c.confirmed && c.actionBar)
+    if (c.mosaicMode)
+        DrawTextBox(dc, c.hFont, kHintTextMosaic,
+                    0, c.monY + kHintTop * c.dpi / 96, c, true);
+    else if (c.confirmed && c.lockSelection)
+        DrawTextBox(dc, c.hFont, kHintTextLocked,
+                    0, c.monY + kHintTop * c.dpi / 96, c, true);
+    else if (c.confirmed && c.actionBar)
         DrawTextBox(dc, c.hFont, kHintTextConfirm,
                     0, c.monY + kHintTop * c.dpi / 96, c, true);
+    else if (c.confirmed)
+        DrawTextBox(dc, c.hFont, kHintTextAdjust,
+                    0, c.monY + kHintTop * c.dpi / 96, c, true);
 
-    // 7) 快捷操作栏：画在选区/整屏的最上层，命中测试与绘制使用同一份矩形
-    if (c.confirmed && c.actionBar)
+    // 7) 打码模式的拖动预览：只画虚线框，松手才真正改像素（拖动中不碰帧缓冲，
+    //    否则每移动一像素就要像素化一次，大选区会明显卡顿）
+    if (c.mosaicMode && c.mosaicDragging && c.mosaicHasRect)
+    {
+        HPEN pen = CreatePen(PS_DOT, 1, RGB(255, 255, 255));
+        HGDIOBJ oldPen = SelectObject(dc, pen);
+        HGDIOBJ oldBr  = SelectObject(dc, GetStockObject(NULL_BRUSH));
+        Rectangle(dc, c.mosaicRect.left, c.mosaicRect.top,
+                  c.mosaicRect.right, c.mosaicRect.bottom);
+        SelectObject(dc, oldBr);
+        SelectObject(dc, oldPen);
+        DeleteObject(pen);
+    }
+
+    // 8) 快捷操作栏 / 打码小工具栏：画在选区/整屏的最上层，
+    //    命中测试与绘制使用同一份矩形（两者互斥：打码模式下操作栏不显示）
+    if (c.mosaicMode)
+        DrawMosaicBar(c, dc);
+    else if (c.confirmed && c.actionBar)
         DrawActionBar(c, dc);
     POINT ptSrc{ 0, 0 };
     SIZE  winSize{ c.winW, c.winH };
@@ -814,7 +1581,7 @@ bool UpdateHover(SnipCtx& c, POINT pt)
     if (!c.pickWindow)
         return false;
 
-    // 只有主显示器区域有底图，其他显示器不做窗口识别
+    // 只有有底图的区域做窗口识别（底图合成失败时仅主显示器有画面）
     const RECT mon{ c.monX, c.monY, c.monX + c.monW, c.monY + c.monH };
     const POINT scrPt{ pt.x + c.originX, pt.y + c.originY };
     bool found = false;
@@ -872,20 +1639,87 @@ LRESULT CALLBACK SnipProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam)
     switch (msg)
     {
     case WM_LBUTTONDOWN:
+        // 打码模式必须排在最前：此时既不拖选区、也不做窗口识别，
+        // 只处理小工具栏按钮与选区内的打码矩形。漏掉这条分支就会落进
+        // 下面的 confirmed/拖选区逻辑，把用户调好的选区改掉
+        if (c->mosaicMode)
+        {
+            const POINT pt{ GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam) };
+            const int hit = HitMosaicBar(*c, pt);
+            if (hit != BarNone)
+            {
+                HandleBarClick(*c, hit);
+                return 0;
+            }
+            // 只在选区内画打码矩形：选区外是压暗区，打码没有意义
+            if (PtInRect(&c->sel, pt))
+            {
+                SetCapture(hWnd);
+                c->mosaicDragging = true;
+                c->mosaicDown     = pt;
+                c->ptNow          = pt;
+                c->mosaicRect     = RECT{ pt.x, pt.y, pt.x, pt.y };
+                c->mosaicHasRect  = false;
+            }
+            return 0;
+        }
         if (c->confirmed)
         {
             const POINT pt{ GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam) };
+            // 1) 先看是否点在操作栏上（按钮优先，避免选区覆盖到工具栏时点不到按钮）
             const int hit = HitActionBar(*c, pt);
             if (hit != BarNone)
             {
                 HandleBarClick(*c, hit);
+                return 0;
             }
-            else if (c->shareOpen)
+            // 2) 再看是否落在选区手柄/内部：确认后仍允许调整大小与位置
+            if (c->resizable)
+            {
+                const Grip g = HitGrip(*c, pt);
+                if (g != Grip::None)
+                {
+                    SetCapture(hWnd);
+                    c->resizing    = true;
+                    c->resizeGrip  = g;
+                    c->resizeDown  = pt;
+                    c->selDown     = c->sel;
+                    if (c->shareOpen)
+                    {
+                        c->shareOpen = false;
+                        c->barHover  = BarNone;
+                    }
+                    return 0;
+                }
+            }
+            if (c->shareOpen)
             {
                 // 点工具栏外面只收起分享子菜单，不取消截图（避免误触丢失结果）
                 c->shareOpen = false;
                 c->barHover  = BarNone;
                 Compose(*c);
+            }
+            else if (PtInRect(&c->sel, pt))
+            {
+                // 点选区内部但没命中手柄（被工具栏挡住等情况）：什么都不做，
+                // 避免误把辛苦调好的选区清掉
+            }
+            else if (c->lockSelection)
+            {
+                // 锁定态下点选区外也不重开框选：此时标注/打码结果已绑在现有选区上，
+                // 拉一个新选区等于静默丢弃全部编辑（用户的原意通常是「再点一下空白」）
+            }
+            else
+            {
+                // 点选区外空白：只是"按下了"，真正重新拉选区要等拖动超过阈值。
+                // 单纯点一下（常见于想点空白处取消分享菜单）不改变现有选区
+                SetCapture(hWnd);
+                c->pendingReselect = true;
+                c->dragging        = false;
+                c->resizing        = false;
+                c->ctrlDown        = (GetAsyncKeyState(VK_CONTROL) & 0x8000) != 0;
+                c->ptDown          = pt;
+                c->ptNow           = pt;
             }
             return 0;
         }
@@ -907,9 +1741,68 @@ LRESULT CALLBACK SnipProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam)
     case WM_MOUSEMOVE:
     {
         const POINT pt{ GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam) };
+        // 打码模式：拖动中更新预览矩形；不拖动时只更新小工具栏的悬停高亮。
+        // 这里绝不能落到下面的 UpdateHover（窗口识别）或选区缩放分支
+        if (c->mosaicMode)
+        {
+            if (c->mosaicDragging)
+            {
+                c->ptNow = pt;
+                MosaicUpdateRect(*c);
+                Compose(*c);
+            }
+            else if (UpdateBarHover(*c, pt))
+            {
+                Compose(*c);
+            }
+            return 0;
+        }
         if (c->confirmed)
         {
-            if (UpdateBarHover(*c, pt))
+            if (c->resizing)
+            {
+                c->ptNow = pt;
+                ResizeSelection(*c, c->selDown, c->resizeGrip,
+                                pt.x - c->resizeDown.x, pt.y - c->resizeDown.y);
+                // 缩放期间光标可能移出手柄，指针形状仍按当前手柄固定
+                c->hoverGrip = c->resizeGrip;
+                Compose(*c);
+                return 0;
+            }
+            if (c->pendingReselect)
+            {
+                // 选区外按下后拖动超过阈值 -> 放弃旧选区，转入全新的框选
+                const int dx = pt.x - c->ptDown.x;
+                const int dy = pt.y - c->ptDown.y;
+                if ((dx < 0 ? -dx : dx) > kClickSlopPx ||
+                    (dy < 0 ? -dy : dy) > kClickSlopPx)
+                {
+                    c->pendingReselect = false;
+                    c->confirmed       = false;
+                    c->resizable       = false;
+                    c->dragging        = true;
+                    c->movedBeyondSlop = true;
+                    c->hasSel          = false;
+                    c->hasHover        = false;
+                    c->hoverHwnd       = nullptr;
+                    c->clickHadHover   = false;
+                    c->ptNow           = pt;
+                    UpdateSel(*c);
+                    c->hasSel = true;
+                    Compose(*c);
+                }
+                return 0;
+            }
+            bool changed = UpdateBarHover(*c, pt);
+            // 光标形状：手柄按方向、选区内部按"移动"、其余回十字
+            const Grip g = c->resizable ? HitGrip(*c, pt) : Grip::None;
+            if (g != c->hoverGrip)
+            {
+                c->hoverGrip = g;
+                // 提示文字里带了"拖动手柄"的说明，但手柄本身已改变指针形状，
+                // 不必为它重绘整屏
+            }
+            if (changed)
                 Compose(*c);
             return 0;
         }
@@ -942,8 +1835,51 @@ LRESULT CALLBACK SnipProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam)
 
     case WM_LBUTTONUP:
     {
-        if (c->confirmed)
+        // 打码模式：松手即把预览矩形像素化（位移为 0 视为误点，不打码）
+        if (c->mosaicMode)
+        {
+            if (c->mosaicDragging)
+            {
+                ReleaseCapture();
+                c->mosaicDragging = false;
+                c->ptNow = POINT{ GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam) };
+                MosaicUpdateRect(*c);
+                c->mosaicHasRect = false;
+                if (c->mosaicRect.right > c->mosaicRect.left &&
+                    c->mosaicRect.bottom > c->mosaicRect.top)
+                {
+                    const RECT fr = FrameRectOfRect(*c, c->mosaicRect);
+                    MosaicApply(*c, fr);
+                    // 帧已变：压暗层与选区还原都从帧取样，必须重建后再合成，
+                    // 否则遮罩上看到的还是打码前的画面
+                    RebuildDim(*c);
+                    LOG_INFO(L"打码: 应用块 %ld,%ld %ldx%ld (共 %d 块)",
+                             fr.left, fr.top, fr.right - fr.left,
+                             fr.bottom - fr.top, (int)c->mosaicPatches.size());
+                }
+                Compose(*c);
+            }
             return 0;
+        }
+        if (c->confirmed)
+        {
+            if (c->resizing)
+            {
+                ReleaseCapture();
+                c->resizing   = false;
+                c->resizeGrip = Grip::None;
+                c->hoverGrip  = Grip::None;
+                return 0;
+            }
+            if (c->pendingReselect)
+            {
+                // 没拖起来：当作普通单击，现有选区保持不变
+                ReleaseCapture();
+                c->pendingReselect = false;
+                return 0;
+            }
+            return 0;
+        }
         if (!c->dragging)
             return 0;
         ReleaseCapture();
@@ -954,32 +1890,109 @@ LRESULT CALLBACK SnipProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam)
         return 0;
     }
 
+    case WM_LBUTTONDBLCLK:
+        // 打码模式下双击无意义（连点两下会被当成两块极小的打码），直接吞掉
+        if (c->mosaicMode)
+            return 0;
+        // 确认后双击选区内部 = 确认（截图流程等价于点"复制"；区域录制直接返回）
+        if (c->confirmed && c->hasSel)
+        {
+            const POINT pt{ GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam) };
+            if (PtInRect(&c->sel, pt))
+            {
+                c->action = c->actionBar ? SnipAction::Copy : SnipAction::None;
+                c->done   = true;
+            }
+        }
+        return 0;
+
     case WM_RBUTTONDOWN:
     case WM_MBUTTONDOWN:
-        if (c->dragging)
+        // 打码模式下右键 = 取消打码（丢弃本次修改并退回操作栏），
+        // 不能直接把整次截图取消掉
+        if (c->mosaicMode)
+        {
+            ExitMosaicMode(*c, false);
+            return 0;
+        }
+        if (c->dragging || c->resizing || c->pendingReselect)
             ReleaseCapture();
-        c->dragging = false;
+        c->dragging        = false;
+        c->resizing        = false;
+        c->pendingReselect = false;
         c->canceled = true;
         c->done = true;
         return 0;
 
     case WM_KEYDOWN:
+        // 打码模式：Esc = 取消打码（不是取消截图）、回车 = 完成。
+        // 必须排在下面通用的 Esc 分支之前，否则一按 Esc 整张截图就没了
+        if (c->mosaicMode)
+        {
+            if (wParam == VK_ESCAPE)
+            {
+                ExitMosaicMode(*c, false);
+                return 0;
+            }
+            if (wParam == VK_RETURN)
+            {
+                ExitMosaicMode(*c, true);
+                return 0;
+            }
+            return 0;   // 打码模式下不响应方向键微调选区等其它键
+        }
         if (wParam == VK_ESCAPE)
         {
-            if (c->dragging)
+            if (c->dragging || c->resizing || c->pendingReselect)
                 ReleaseCapture();
-            c->dragging = false;
+            c->dragging        = false;
+            c->resizing        = false;
+            c->pendingReselect = false;
             c->canceled = true;
             c->done = true;
             return 0;
         }
         if (c->confirmed)
         {
-            // 操作栏显示后：回车 = 复制（最常用），方向键不再调整已确认的选区
+            // 操作栏显示后：回车 = 确认。截图流程等价于"复制"（最常用）；
+            // 区域录制没有操作栏，回车即返回当前选区
             if (wParam == VK_RETURN)
             {
-                c->action = SnipAction::Copy;
+                c->action = c->actionBar ? SnipAction::Copy : SnipAction::None;
                 c->done   = true;
+                return 0;
+            }
+            // U = 解锁选区（标注 / 打码之后选区被冻结，用户需要显式放弃编辑才能再调整）
+            if (c->lockSelection && wParam == 'U')
+            {
+                c->lockSelection = false;
+                c->hoverGrip     = Grip::None;
+                LOG_INFO(L"框选: 用户解锁选区，可重新调整（编辑结果将被丢弃）");
+                Compose(*c);
+                return 0;
+            }
+            // 方向键在确认态仍然微调选区（Shift = 10px）：框选精度靠它兜底。
+            // 锁定态下直接跳过，否则每按一次都会走一遍无效的 ResizeSelection + 整屏重绘
+            if (c->resizable && !c->lockSelection)
+            {
+                const int step = (GetAsyncKeyState(VK_SHIFT) & 0x8000) ? 10 : 1;
+                int dx = 0, dy = 0;
+                switch (wParam)
+                {
+                case VK_LEFT:  dx = -step; break;
+                case VK_RIGHT: dx =  step; break;
+                case VK_UP:    dy = -step; break;
+                case VK_DOWN:  dy =  step; break;
+                default: break;
+                }
+                if (dx || dy)
+                {
+                    // 无手柄按下时方向键微调右下角，等价于拖 BottomRight
+                    const Grip g = (c->resizeGrip != Grip::None) ? c->resizeGrip
+                                                                : Grip::BottomRight;
+                    ResizeSelection(*c, c->sel, g, dx, dy);
+                    Compose(*c);
+                }
             }
             return 0;
         }
@@ -1034,9 +2047,18 @@ LRESULT CALLBACK SnipProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam)
             }
             else if (c->escArmed)
             {
-                if (c->dragging)
+                // 打码模式下 Esc 只取消打码：兜底定时器同样要遵守，
+                // 否则遮罩失焦时按 Esc 会直接丢掉整张截图
+                if (c->mosaicMode)
+                {
+                    ExitMosaicMode(*c, false);
+                    return 0;
+                }
+                if (c->dragging || c->resizing || c->pendingReselect)
                     ReleaseCapture();
-                c->dragging = false;
+                c->dragging        = false;
+                c->resizing        = false;
+                c->pendingReselect = false;
                 c->canceled = true;
                 c->done = true;
             }
@@ -1044,6 +2066,20 @@ LRESULT CALLBACK SnipProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam)
         return 0;
 
     case WM_SETCURSOR:
+        if (LOWORD(lParam) == HTCLIENT && c->mosaicMode)
+        {
+            POINT pt{};
+            if (GetCursorPos(&pt))
+            {
+                ScreenToClient(hWnd, &pt);
+                if (HitMosaicBar(*c, pt) != BarNone)
+                {
+                    SetCursor(LoadCursorW(nullptr, IDC_HAND));
+                    return TRUE;
+                }
+            }
+            break;   // 其余位置用窗口类的十字光标（打码是拖矩形，不是移动选区）
+        }
         if (LOWORD(lParam) == HTCLIENT && c->confirmed)
         {
             POINT pt{};
@@ -1054,6 +2090,15 @@ LRESULT CALLBACK SnipProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam)
                 {
                     SetCursor(LoadCursorW(nullptr, IDC_HAND));
                     return TRUE;
+                }
+                if (c->resizable)
+                {
+                    const Grip g = c->resizing ? c->resizeGrip : HitGrip(*c, pt);
+                    if (g != Grip::None)
+                    {
+                        SetCursor(LoadCursorForGrip(g));
+                        return TRUE;
+                    }
                 }
             }
         }
@@ -1151,7 +2196,7 @@ bool RunSnipping(HINSTANCE hinst, const ImageBGRA& frame, SnipSelection& out,
     if (!clsReady)
     {
         WNDCLASSEXW wc{ sizeof(wc) };
-        wc.style         = CS_HREDRAW | CS_VREDRAW;
+        wc.style         = CS_HREDRAW | CS_VREDRAW | CS_DBLCLKS;   // 双击确认需要 CS_DBLCLKS
         wc.lpfnWndProc   = SnipProc;
         wc.hInstance     = hinst;
         wc.hCursor       = LoadCursor(nullptr, IDC_CROSS);
@@ -1179,33 +2224,126 @@ bool RunSnipping(HINSTANCE hinst, const ImageBGRA& frame, SnipSelection& out,
     // 线程级 ImmDisableTextFrameService 已实测不可用（本机恒返回 FALSE），故未采用。
     ImmAssociateContext(hwnd, nullptr);
 
+    // 多屏：先合成一张「整个虚拟屏」的底图，让每个显示器都有真实画面。
+    // 主显示器那块用调用方给的冻结帧（它是唯一保证不含本程序窗口的画面），
+    // 其余显示器抓一份桌面快照（GDI 抓不到的窗口区域会是黑的，可接受）。
+    // 合成后 monX/Y/W/H 与 frameW/H 都变成虚拟屏，坐标映射因此退化为恒等，
+    // RebuildDim / 放大镜 / 打码 / 标注全都不需要改
+    ImageBGRA virtualFrame;
+    const ImageBGRA* srcFramePtr = &frame;
+    const bool multiMon = (vw != (mon.right - mon.left) || vh != (mon.bottom - mon.top) ||
+                           vx != mon.left || vy != mon.top);
+    if (multiMon)
+    {
+        virtualFrame.w = (UINT)vw;
+        virtualFrame.h = (UINT)vh;
+        virtualFrame.pixels.assign((size_t)vw * (size_t)vh * 4, 0);
+        HDC screen = GetDC(nullptr);
+        HDC mem = CreateCompatibleDC(screen);
+        // 先铺桌面快照：整块虚拟屏一次 BitBlt（负坐标由源点参数处理）
+        HDC desk = GetDC(nullptr);
+        HBITMAP bmp = CreateCompatibleBitmap(screen, vw, vh);
+        if (bmp)
+        {
+            HGDIOBJ oldBmp = SelectObject(mem, bmp);
+            BitBlt(mem, 0, 0, vw, vh, desk, vx, vy, SRCCOPY);
+            // 主显示器那块改用冻结帧覆盖（1:1 拷贝，尺寸一致时不做缩放）
+            HDC frameDc = CreateCompatibleDC(screen);
+            void* fb = nullptr;
+            HBITMAP fbm = CreateTopDownDib(screen, (int)frame.w, (int)frame.h, &fb);
+            if (fbm && fb && frame.Stride() == (size_t)frame.w * 4)
+            {
+                memcpy(fb, frame.pixels.data(), frame.pixels.size());
+                HGDIOBJ oldF = SelectObject(frameDc, fbm);
+                const int dstX = mon.left - vx;
+                const int dstY = mon.top - vy;
+                SetStretchBltMode(mem, COLORONCOLOR);
+                StretchBlt(mem, dstX, dstY, mon.right - mon.left, mon.bottom - mon.top,
+                           frameDc, 0, 0, (int)frame.w, (int)frame.h, SRCCOPY);
+                SelectObject(frameDc, oldF);
+            }
+            if (fbm) DeleteObject(fbm);
+            DeleteDC(frameDc);
+            // GetDIBits 要求位图「没有被选进任何 DC」，必须先解选再取像素
+            SelectObject(mem, oldBmp);
+            BITMAPINFO bi{};
+            bi.bmiHeader.biSize        = sizeof(BITMAPINFOHEADER);
+            bi.bmiHeader.biWidth       = vw;
+            bi.bmiHeader.biHeight      = -vh;   // 自上而下，与 ImageBGRA 一致
+            bi.bmiHeader.biPlanes      = 1;
+            bi.bmiHeader.biBitCount    = 32;
+            bi.bmiHeader.biCompression = BI_RGB;
+            if (GetDIBits(mem, bmp, 0, (UINT)vh, virtualFrame.pixels.data(), &bi,
+                          DIB_RGB_COLORS) == 0)
+            {
+                LOG_WARN(L"框选: 虚拟屏底图取像素失败，回退主显示器底图");
+                virtualFrame.Clear();
+            }
+            else
+            {
+                // BI_RGB 的 32bpp DIB 不保证 alpha 字节：为 0 时存 PNG 会整张透明
+                // （剪贴板 CF_DIB 不看 alpha，所以「复制正常、保存全透明」）
+                for (size_t i = 3; i < virtualFrame.pixels.size(); i += 4)
+                    virtualFrame.pixels[i] = 255;
+            }
+        }
+        if (desk) ReleaseDC(nullptr, desk);
+        DeleteDC(mem);
+        if (bmp) DeleteObject(bmp);
+        if (screen) ReleaseDC(nullptr, screen);
+        if (virtualFrame.Valid())
+            srcFramePtr = &virtualFrame;
+        else
+            LOG_WARN(L"框选: 多屏底图合成失败，仅主显示器有底图");
+    }
+
     SnipCtx c;
     c.hwnd       = hwnd;
     c.winW       = vw;
     c.winH       = vh;
     c.originX    = vx;
     c.originY    = vy;
-    c.frameW     = frame.w;
-    c.frameH     = frame.h;
     c.pickWindow = windowPick;
     c.actionBar  = actionBar;
     c.annotStyle = annotStyle;
-    // 主显示器矩形换算到窗口坐标系：单显示器时为 (0,0,winW,winH)，与原逻辑等价
-    c.monX   = mon.left - vx;
-    c.monY   = mon.top  - vy;
-    c.monW   = mon.right - mon.left;
-    c.monH   = mon.bottom - mon.top;
+    c.srcFrame   = srcFramePtr;
+    // 主显示器矩形换算到窗口坐标系（区域录制返回时换算回原帧坐标要用）
+    c.primRect    = RECT{ mon.left - vx, mon.top - vy,
+                          mon.right - vx, mon.bottom - vy };
+    c.primFrameW  = frame.w;
+    c.primFrameH  = frame.h;
+    if (srcFramePtr == &virtualFrame)
+    {
+        // 合成底图 = 整个虚拟屏：坐标映射变成恒等，下面所有逻辑无需感知多屏
+        c.frameW = (UINT)vw;
+        c.frameH = (UINT)vh;
+        c.monX = 0;
+        c.monY = 0;
+        c.monW = vw;
+        c.monH = vh;
+    }
+    else
+    {
+        c.frameW = frame.w;
+        c.frameH = frame.h;
+        // 单显示器：主显示器矩形即整个窗口，与原逻辑完全等价
+        c.monX   = mon.left - vx;
+        c.monY   = mon.top  - vy;
+        c.monW   = mon.right - mon.left;
+        c.monH   = mon.bottom - mon.top;
+    }
 
     HDC ref = GetDC(nullptr);
     c.dpi = GetDeviceCaps(ref, LOGPIXELSY);
     if (c.dpi < 96)
         c.dpi = 96;
+    c.gripPx = std::max(MulDiv(8, c.dpi, 96), 6);
 
     void* bits = nullptr;
-    c.hbmFrame = CreateTopDownDib(ref, (int)frame.w, (int)frame.h, &bits);
+    c.hbmFrame = CreateTopDownDib(ref, (int)c.frameW, (int)c.frameH, &bits);
     c.frameBits = (BYTE*)bits;
-    if (bits && frame.Stride() == (size_t)frame.w * 4)
-        memcpy(bits, frame.pixels.data(), frame.pixels.size());
+    if (bits && c.srcFrame && c.srcFrame->Stride() == (size_t)c.frameW * 4)
+        memcpy(bits, c.srcFrame->pixels.data(), c.srcFrame->pixels.size());
 
     void* bitsWork = nullptr;
     c.hbmDim  = CreateTopDownDib(ref, vw, vh, (void**)&c.dimBits);
@@ -1224,8 +2362,8 @@ bool RunSnipping(HINSTANCE hinst, const ImageBGRA& frame, SnipSelection& out,
         return false;
     }
 
-    // 压暗底图只在初始化时算一次：先把帧拉伸到「主显示器矩形」（唯一有底图的区域），
-    // 其余显示器所在的区域填同色深底，再只对有底图的区域逐通道乘系数。
+    // 压暗底图只在初始化时算一次：先把帧拉伸到「有底图的矩形」，
+    // 其余区域（合成失败时才有）填同色深底，再只对有底图的区域逐通道乘系数。
     // 这样鼠标移动时只有两次 Blt，压暗这类逐像素运算不会跟着鼠标走。
     // 标注会改写帧 DIB，故这一段提成 RebuildDim，标注完成后要重跑一次
     RebuildDim(c);
@@ -1247,7 +2385,8 @@ bool RunSnipping(HINSTANCE hinst, const ImageBGRA& frame, SnipSelection& out,
     SetTimer(hwnd, kEscTimerId, kEscTimerMs, nullptr);
     SetForegroundWindow(hwnd);
     SetFocus(hwnd);
-    LOG_INFO(L"框选: 遮罩已显示 %dx%d (底图 %ux%u)", vw, vh, frame.w, frame.h);
+    LOG_INFO(L"框选: 遮罩已显示 %dx%d (底图 %ux%u%s)", vw, vh, c.frameW, c.frameH,
+             (srcFramePtr == &virtualFrame) ? L", 多屏合成" : L"");
 
     // ---- 模态消息循环 ----
     // 只处理遮罩窗口自身的消息：主窗口已隐藏，且要避免嵌套分发主窗口的
@@ -1268,8 +2407,11 @@ bool RunSnipping(HINSTANCE hinst, const ImageBGRA& frame, SnipSelection& out,
 
             ImageBGRA crop;
             // 二次标注要以「上一次的标注结果」为底，否则第二次会把第一遍的图形全丢掉
-            bool haveCrop = c.annotated ? (crop = c.edited, true)
-                                        : CropImage(frame, FrameRectOf(c), crop);
+            // 底图可能是多屏合成图，必须从 c.srcFrame 裁（不能再用调用方的主显示器帧）
+            bool haveCrop = c.annotated
+                                ? (crop = c.edited, true)
+                                : (c.srcFrame ? CropImage(*c.srcFrame, FrameRectOf(c), crop)
+                                              : false);
             if (!haveCrop)
             {
                 LOG_ERR(L"标注: 选区裁剪失败");
@@ -1281,6 +2423,10 @@ bool RunSnipping(HINSTANCE hinst, const ImageBGRA& frame, SnipSelection& out,
                 {
                     c.edited    = std::move(marked);
                     c.annotated = true;
+                    // 标注结果与当前选区尺寸一一对应：此后必须冻结选区，
+                    // 否则用户拖一下手柄就会让图形与画面错位（DropAnnotation 虽然会还原，
+                    // 但用户看到的是「刚画好的图突然全没了」）
+                    c.lockSelection = true;
                     // 标注图替换帧缓冲里对应区域：之后选复制/保存/另存为都直接
                     // 用调用方从 edited 取像素，遮罩画面也同步显示标注结果
                     if (c.frameBits)
@@ -1294,6 +2440,9 @@ bool RunSnipping(HINSTANCE hinst, const ImageBGRA& frame, SnipSelection& out,
                                       (size_t)fr.left * 4;
                             memcpy(d, s, (size_t)c.edited.w * 4);
                         }
+                        // 记下标注结果在帧里占的位置：之后用户若拖动选区，
+                        // 要按这块矩形把原始像素还原回去（见 DropAnnotation）
+                        c.annotFrameRect = fr;
                         // 压暗层与选区还原都从帧 DIB 取样，帧已变，需重建压暗层
                         RebuildDim(c);
                     }
@@ -1352,10 +2501,65 @@ bool RunSnipping(HINSTANCE hinst, const ImageBGRA& frame, SnipSelection& out,
     out.annotated = c.annotated;
     if (c.annotated)
         out.edited = std::move(c.edited);
-    if (c.full)
-        out.px = RECT{ 0, 0, (LONG)c.frameW, (LONG)c.frameH };
+
+    // 选区当前处于「底图坐标」：多屏时底图是整个虚拟屏，单屏时就是主显示器帧。
+    // 截图流程的调用方看到 annotated 就直接用 edited，否则要按 px 自己从主显示器
+    // 帧裁剪——所以跨屏选区必须在这里现裁一张、按 annotated 返回，否则它裁不出来。
+    // 区域录制（actionBar == false）拿的是主显示器帧坐标，必须换算回去（跨屏则夹回）。
+    const RECT selRect = c.full ? RECT{ c.monX, c.monY, c.monX + c.monW, c.monY + c.monH }
+                                : FrameRectOf(c);
+    const bool fromVirtual = (c.frameW != c.primFrameW || c.frameH != c.primFrameH);
+
+    if (!actionBar)
+    {
+        // 区域录制：夹回主显示器矩形后按原始映射换算成帧像素
+        RECT r = selRect;
+        if (!IntersectRect(&r, &r, &c.primRect) || r.right <= r.left || r.bottom <= r.top)
+            r = c.primRect;
+        if (r.left < c.primRect.left || r.top < c.primRect.top ||
+            r.right > c.primRect.right || r.bottom > c.primRect.bottom)
+        {
+            r.left   = ClampI(r.left,   c.primRect.left, c.primRect.right);
+            r.top    = ClampI(r.top,    c.primRect.top,  c.primRect.bottom);
+            r.right  = ClampI(r.right,  c.primRect.left, c.primRect.right);
+            r.bottom = ClampI(r.bottom, c.primRect.top,  c.primRect.bottom);
+            LOG_WARN(L"区域录制: 选区跨到其他显示器，已夹回主显示器范围");
+        }
+        const int pw = (int)c.primRect.right - (int)c.primRect.left;
+        const int ph = (int)c.primRect.bottom - (int)c.primRect.top;
+        const double sx = pw > 0 ? (double)c.primFrameW / pw : 1.0;
+        const double sy = ph > 0 ? (double)c.primFrameH / ph : 1.0;
+        out.px.left   = ClampI((int)((r.left   - c.primRect.left) * sx + 0.5), 0, (int)c.primFrameW);
+        out.px.top    = ClampI((int)((r.top    - c.primRect.top)  * sy + 0.5), 0, (int)c.primFrameH);
+        out.px.right  = ClampI((int)((r.right  - c.primRect.left) * sx + 0.5), 0, (int)c.primFrameW);
+        out.px.bottom = ClampI((int)((r.bottom - c.primRect.top)  * sy + 0.5), 0, (int)c.primFrameH);
+        if (out.px.right <= out.px.left || out.px.bottom <= out.px.top)
+            out.px = RECT{ 0, 0, (LONG)c.primFrameW, (LONG)c.primFrameH };
+        out.fullScreen = (out.px.left == 0 && out.px.top == 0 &&
+                          out.px.right == (LONG)c.primFrameW &&
+                          out.px.bottom == (LONG)c.primFrameH);
+    }
     else
-        out.px = FrameRectOf(c);
+    {
+        out.px = selRect;
+        if (c.full)
+            out.px = RECT{ 0, 0, (LONG)c.frameW, (LONG)c.frameH };
+        // 多屏底图：调用方手里的主显示器帧裁不出这块选区，必须这里现裁一张。
+        // 标注过的话 edited 已经是最终图，不要覆盖
+        if (fromVirtual && !out.annotated && c.srcFrame)
+        {
+            ImageBGRA crop;
+            if (CropImage(*c.srcFrame, out.px, crop))
+            {
+                out.edited    = std::move(crop);
+                out.annotated = true;
+            }
+            else
+            {
+                LOG_ERR(L"框选: 多屏选区裁剪失败");
+            }
+        }
+    }
 
     LOG_INFO(L"框选: 结果 %ld,%ld %ldx%ld (整屏=%d, 动作=%d, 标注=%d)",
              out.px.left, out.px.top, out.px.right - out.px.left,

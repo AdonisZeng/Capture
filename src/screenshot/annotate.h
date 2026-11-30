@@ -20,6 +20,8 @@ enum AnnotateTool
     AnnotateArrow,         // 箭头
     AnnotatePen,           // 画笔（自由曲线）
     AnnotateHighlight,     // 高亮笔（半透明粗线）
+    AnnotateText,          // 文字（单击定位，走系统输入法输入）
+    AnnotateNumber,        // 序号标记（单击落一个自动递增的圆徽章）
     AnnotateToolCount
 };
 

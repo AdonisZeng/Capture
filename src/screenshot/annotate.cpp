@@ -76,12 +76,17 @@ const int kWidths[] = { 2, 4, 7, 11, 16 };
 constexpr int kWidthCount = (int)(sizeof(kWidths) / sizeof(kWidths[0]));
 
 const wchar_t kToolText[AnnotateToolCount][8] = {
-    L"矩形", L"椭圆", L"直线", L"箭头", L"画笔", L"高亮"
+    L"矩形", L"椭圆", L"直线", L"箭头", L"画笔", L"高亮", L"文字", L"序号"
 };
+
+// 文字字号与序号徽章半径：按线宽档位索引取，均以「屏幕显示像素」定义，
+// 落到图像坐标时再除以 scale（与线宽同一套换算，保证输出与编辑时观感一致）
+const int kTextPx[5]   = { 18, 24, 32, 42, 56 };
+const int kNumberRpx[5] = { 14, 18, 22, 28, 34 };
 
 const wchar_t kClassName[] = L"CaptureAnnotateClass";
 const wchar_t kHint[] =
-    L"拖拽绘制 · Ctrl+Z 撤销 · Ctrl+Y 重做 · 回车完成 · Esc 取消";
+    L"拖拽绘制（文字/序号单击）· Ctrl+Z 撤销 · Ctrl+Y 重做 · 回车完成 · Esc 取消";
 
 // Esc 兜底轮询：窗口失去焦点后收不到 WM_KEYDOWN，与框选遮罩同策略
 constexpr UINT_PTR kEscTimer   = 1;
@@ -108,6 +113,10 @@ struct Op
     COLORREF color = RGB(229, 72, 77);
     float    width = 2.0f;
     std::vector<POINT> pts;    // 矩形/椭圆/直线/箭头只用首尾两点；画笔/高亮用全程轨迹
+    // 文字工具：width 存的是「图像坐标下的字号」，text 是内容；
+    // 序号工具：width 存的是「图像坐标下的徽章半径」，number 是编号
+    std::wstring text;
+    int          number = 0;
 };
 struct Ctx
 {
@@ -161,6 +170,18 @@ struct Ctx
     bool escDown = true;             // Esc 边沿检测（进入时视为已按下，必须松开再按）
     bool done = false;
     bool canceled = false;
+
+    // ---- 文字工具输入态 ----
+    // 进入输入态时恢复输入法、退出时解绑：标注窗口平时不关联 IMM（防第三方输入法
+    // 在 TSF 侧崩溃），只有文字工具需要它，且只在这段时间内关联
+    bool      textInput  = false;    // 正在输入文字
+    std::wstring textBuf;            // 已提交到本次输入框的内容
+    std::wstring imeComp;            // 输入法组合中的临时串（仅用于显示）
+    POINT     textPos{};             // 输入框左上角（图像坐标）
+    RECT      textBoxScreen{};       // 输入框在客户区的矩形（用于脏区恢复）
+    HIMC      savedImc = nullptr;    // 窗口创建时被解绑的原 HIMC
+    ULONGLONG caretTick = 0;         // 光标闪烁基准
+    bool      caretOn = true;
 };
 
 Ctx* g_ctx = nullptr;   // 同一时刻只可能有一个标注窗口
@@ -286,6 +307,54 @@ void DrawArrow(Gdiplus::Graphics& g, const Gdiplus::Pen& pen, POINT a, POINT b, 
     g.FillPolygon(&br, tri, 3);
 }
 
+// 文字：字体与主界面同源（微软雅黑），取不到时回退 Arial。
+// 字号存在 op.width（图像坐标），因此缩放显示时与最终输出一致
+void DrawTextOp(Gdiplus::Graphics& g, const Op& op, POINT at)
+{
+    if (op.text.empty())
+        return;
+    // FontFamily 的赋值运算符是私有的，只能用指针二选一，不能重新赋值
+    Gdiplus::FontFamily familyYaHei(L"Microsoft YaHei");
+    Gdiplus::FontFamily familyArial(L"Arial");
+    Gdiplus::FontFamily* family = familyYaHei.IsAvailable()
+                                      ? &familyYaHei : &familyArial;
+    Gdiplus::Font font(family, (Gdiplus::REAL)op.width, Gdiplus::FontStyleRegular,
+                       Gdiplus::UnitPixel);
+    Gdiplus::SolidBrush br(MakeColor(op.color, 255));
+    Gdiplus::StringFormat fmt;
+    fmt.SetFormatFlags(Gdiplus::StringFormatFlagsNoWrap | Gdiplus::StringFormatFlagsNoClip);
+    g.DrawString(op.text.c_str(), -1, &font, Gdiplus::PointF((Gdiplus::REAL)at.x,
+                                                             (Gdiplus::REAL)at.y),
+                 &fmt, &br);
+}
+
+// 序号：实心圆 + 白色数字。半径存在 op.width（图像坐标）
+void DrawNumberOp(Gdiplus::Graphics& g, const Op& op, POINT at)
+{
+    const Gdiplus::REAL r = op.width;
+    if (r < 1.0f)
+        return;
+    Gdiplus::SolidBrush badge(MakeColor(op.color, 255));
+    g.FillEllipse(&badge, (Gdiplus::REAL)at.x - r, (Gdiplus::REAL)at.y - r, r * 2, r * 2);
+
+    wchar_t num[16] = {};
+    swprintf_s(num, L"%d", op.number);
+    Gdiplus::FontFamily familyYaHei(L"Microsoft YaHei");
+    Gdiplus::FontFamily familyArial(L"Arial");
+    Gdiplus::FontFamily* family = familyYaHei.IsAvailable()
+                                      ? &familyYaHei : &familyArial;
+    Gdiplus::Font font(family, r * 1.15f, Gdiplus::FontStyleBold, Gdiplus::UnitPixel);
+    Gdiplus::SolidBrush white(Gdiplus::Color(255, 255, 255, 255));
+    Gdiplus::StringFormat fmt;
+    fmt.SetAlignment(Gdiplus::StringAlignmentCenter);
+    fmt.SetLineAlignment(Gdiplus::StringAlignmentCenter);
+    fmt.SetFormatFlags(Gdiplus::StringFormatFlagsNoWrap);
+    g.DrawString(num, -1, &font, Gdiplus::RectF((Gdiplus::REAL)at.x - r,
+                                                (Gdiplus::REAL)at.y - r,
+                                                r * 2, r * 2),
+                 &fmt, &white);
+}
+
 void DrawOp(Gdiplus::Graphics& g, const Op& op)
 {
     if (op.pts.empty())
@@ -319,6 +388,12 @@ void DrawOp(Gdiplus::Graphics& g, const Op& op)
         break;
     case AnnotateArrow:
         DrawArrow(g, pen, a, b, op.width);
+        break;
+    case AnnotateText:
+        DrawTextOp(g, op, a);
+        break;
+    case AnnotateNumber:
+        DrawNumberOp(g, op, a);
         break;
     default:   // 画笔 / 高亮
         if (op.pts.size() >= 2)
@@ -388,6 +463,10 @@ bool OpHasExtent(const Op& op)
 void ComposeAll(Ctx& c);
 void ComposeChrome(Ctx& c);
 void ClearPreview(Ctx& c);
+// 文字输入态（定义在窗口过程之前，但按钮/完成/取消都要先能调用）
+void CommitTextInput(Ctx& c);
+void StopTextInput(Ctx& c);
+void DrawTextInput(Ctx& c);
 void RebuildStill(Ctx& c);
 void UpdateStillRegion(Ctx& c, const RECT& imgDirty);
 
@@ -409,6 +488,33 @@ RECT OpImageBounds(const Op& op, int extra)
 {
     if (op.pts.empty())
         return RECT{ 0, 0, 0, 0 };
+
+    // 文字与序号不是「首尾两点围出的框」，包围盒要按内容算：
+    // 文字按字号估宽（中文按 1 字宽、ASCII 按 0.55 字宽），序号按半径。
+    // 宁可估大也不能估小——脏区漏了会在屏幕上留下擦不掉的旧像素
+    if (op.tool == AnnotateText || op.tool == AnnotateNumber)
+    {
+        const POINT a0 = op.pts.front();
+        const float r = op.width;
+        int w = 0;
+        if (op.tool == AnnotateNumber)
+        {
+            w = (int)(r * 2.0f) + 4;
+        }
+        else
+        {
+            float adv = 0.0f;
+            for (wchar_t ch : op.text)
+                adv += (ch < 0x2E80) ? 0.55f : 1.0f;
+            w = (int)(adv * r) + (int)r;   // 末字留一个字宽的余量
+        }
+        const int h = (int)(r * (op.tool == AnnotateNumber ? 2.0f : 1.6f)) + 4;
+        RECT rb{ a0.x - (op.tool == AnnotateNumber ? (int)r : 0), a0.y,
+                 a0.x + w, a0.y + h };
+        const int pad0 = extra;
+        rb.left -= pad0; rb.top -= pad0; rb.right += pad0; rb.bottom += pad0;
+        return rb;
+    }
 
     RECT r{ op.pts.front().x, op.pts.front().y, op.pts.front().x, op.pts.front().y };
     for (const POINT& p : op.pts)
@@ -932,6 +1038,8 @@ void Finish(Ctx& c)
 {
     if (c.done)
         return;
+    if (c.textInput)
+        CommitTextInput(c);   // 还没回车的那段文字也算数
     if (c.dragging)
     {
         c.dragging = false;
@@ -951,6 +1059,8 @@ void Cancel(Ctx& c)
 {
     if (c.done)
         return;
+    if (c.textInput)
+        StopTextInput(c);   // 丢弃未提交的文字
     if (c.dragging)
     {
         c.dragging = false;
@@ -964,7 +1074,12 @@ void Cancel(Ctx& c)
 void OnButton(Ctx& c, int hit)
 {
     if (hit >= BtnTool0 && hit < BtnTool0 + AnnotateToolCount)
+    {
+        // 切工具前必须收起输入态：否则输入框会留在画面上，输入法也还连着
+        if (c.textInput)
+            CommitTextInput(c);
         c.style.tool = hit - BtnTool0;
+    }
     else if (hit >= BtnColor0 && hit < BtnColor0 + kPaletteCount)
         c.style.color = hit - BtnColor0;
     else if (hit >= BtnWidth0 && hit < BtnWidth0 + kWidthCount)
@@ -1029,6 +1144,213 @@ void FreeCtx(Ctx& c)
     if (c.hFontSmall) { DeleteObject(c.hFontSmall); c.hFontSmall = nullptr; }
 }
 // ---------------------------------------------------------------------------
+// 文字工具输入态
+// 输入法只在输入态期间关联窗口：标注窗口平时必须解绑 IMM（见 AGENTS.md 的
+// 豆包输入法崩溃记录），只有真正要打字时才临时接回来，退出立刻解绑。
+// ---------------------------------------------------------------------------
+void ComposeChrome(Ctx& c);   // 前置声明：输入框绘制后需要重绘工具栏区域
+
+// 当前字号（图像坐标）：按线宽档位映射，再除以显示比例
+float TextSizeInImage(const Ctx& c)
+{
+    int idx = c.style.width;
+    if (idx < 0) idx = 0;
+    if (idx > 4) idx = 4;
+    float px = (float)kTextPx[idx] * (float)c.s100 / 100.0f;
+    px /= c.scale;
+    return px < 6.0f ? 6.0f : px;
+}
+
+// 序号徽章半径（图像坐标）
+float NumberRadiusInImage(const Ctx& c)
+{
+    int idx = c.style.width;
+    if (idx < 0) idx = 0;
+    if (idx > 4) idx = 4;
+    float px = (float)kNumberRpx[idx] * (float)c.s100 / 100.0f;
+    px /= c.scale;
+    return px < 4.0f ? 4.0f : px;
+}
+
+// 输入框在客户区的矩形：宽随内容增长（有上限），高按字号算
+RECT TextBoxRect(const Ctx& c)
+{
+    const int sizePx = (int)(TextSizeInImage(c) * c.scale + 0.5f);
+    const int lineH  = sizePx + Scale(c, 10);
+    int w = Scale(c, 220);
+    if (!c.textBuf.empty())
+    {
+        const int tw = sizePx * (int)c.textBuf.size() + Scale(c, 24);
+        if (tw > w) w = tw;
+    }
+    const int maxW = c.imgRect.right - c.imgRect.left - Scale(c, 8);
+    if (w > maxW && maxW > Scale(c, 60))
+        w = maxW;
+
+    const int x = ScreenX(c, c.textPos.x);
+    const int y = ScreenY(c, c.textPos.y);
+    int left = x, top = y;
+    if (left + w > c.imgRect.right) left = c.imgRect.right - w;
+    if (top + lineH > c.imgRect.bottom) top = c.imgRect.bottom - lineH;
+    if (left < c.imgRect.left) left = c.imgRect.left;
+    if (top < c.imgRect.top) top = c.imgRect.top;
+    return RECT{ left, top, left + w, top + lineH };
+}
+
+// 把输入框画到显示层（不碰 still 层，退出时从 still 恢复即可擦掉）
+void DrawTextInput(Ctx& c)
+{
+    if (!c.hdcScreen || !c.hdcStill)
+        return;
+
+    const RECT box = TextBoxRect(c);
+    // 先把这块恢复成静态层内容，避免每次闪烁都叠加上一帧的框
+    BitBlt(c.hdcScreen, box.left, box.top, box.right - box.left, box.bottom - box.top,
+           c.hdcStill, box.left, box.top, SRCCOPY);
+    c.textBoxScreen = box;
+
+    HBRUSH fill = CreateSolidBrush(RGB(28, 32, 42));
+    FrameRect(c.hdcScreen, &box, fill);
+    DeleteObject(fill);
+    FrameRect(c.hdcScreen, &box, (HBRUSH)GetStockObject(WHITE_BRUSH));
+
+    // 已输入内容 + 组合中的临时串（组合串用下划线示意）
+    std::wstring shown = c.textBuf;
+    if (!c.imeComp.empty())
+    {
+        shown += c.imeComp;
+    }
+    HGDIOBJ old = c.hFont ? SelectObject(c.hdcScreen, c.hFont) : nullptr;
+    SetBkMode(c.hdcScreen, TRANSPARENT);
+    SetTextColor(c.hdcScreen, kTextMain);
+    RECT tr = box;
+    tr.left += Scale(c, 6);
+    tr.right -= Scale(c, 6);
+    DrawTextW(c.hdcScreen, shown.c_str(), -1, &tr, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+    if (old)
+        SelectObject(c.hdcScreen, old);
+
+    // 光标：500ms 翻转一次，由已有的 Esc 轮询定时器驱动，不额外开定时器
+    if (c.caretOn)
+    {
+        SIZE sz{};
+        if (c.hFont)
+        {
+            HGDIOBJ prev = SelectObject(c.hdcScreen, c.hFont);
+            GetTextExtentPoint32W(c.hdcScreen, shown.c_str(), (int)shown.size(), &sz);
+            SelectObject(c.hdcScreen, prev);
+        }
+        const int cx = box.left + Scale(c, 6) + sz.cx + Scale(c, 1);
+        const int cy0 = box.top + Scale(c, 4);
+        const int cy1 = box.bottom - Scale(c, 4);
+        RECT caret{ cx, cy0, cx + Scale(c, 1) + 1, cy1 };
+        HBRUSH cb = CreateSolidBrush(kTextMain);
+        FillRect(c.hdcScreen, &caret, cb);
+        DeleteObject(cb);
+    }
+
+    InvalidateRect(c.hwnd, &box, FALSE);
+}
+
+// 进入输入态：把输入法接回窗口，并给一个可见的输入框
+void StartTextInput(Ctx& c, POINT imgPt)
+{
+    if (c.textInput)
+        return;
+    c.textInput = true;
+    c.textBuf.clear();
+    c.imeComp.clear();
+    c.textPos = imgPt;
+    c.caretOn = true;
+    c.caretTick = GetTickCount64();
+
+    // 恢复窗口创建时被解绑的输入法上下文（savedImc 可能是 nullptr，
+    // 那表示系统默认上下文，ImmAssociateContext 传 nullptr 即解绑，故只在非空时恢复）
+    if (c.savedImc)
+        ImmAssociateContext(c.hwnd, c.savedImc);
+    SetFocus(c.hwnd);
+
+    DrawTextInput(c);
+    UpdateWindow(c.hwnd);
+}
+
+// 退出输入态：先擦掉输入框，再把输入法解绑（必须最后做，见文件头的崩溃记录）
+void StopTextInput(Ctx& c)
+{
+    if (!c.textInput)
+        return;
+    c.textInput = false;
+    c.textBuf.clear();
+    c.imeComp.clear();
+
+    RECT box = c.textBoxScreen;
+    if (!IsRectEmpty(&box))
+    {
+        BitBlt(c.hdcScreen, box.left, box.top, box.right - box.left, box.bottom - box.top,
+               c.hdcStill, box.left, box.top, SRCCOPY);
+        InvalidateRect(c.hwnd, &box, FALSE);
+        SetRectEmpty(&c.textBoxScreen);
+    }
+    ImmAssociateContext(c.hwnd, nullptr);
+    UpdateWindow(c.hwnd);
+}
+
+// 提交本次输入：非空才生成图形（空文本按取消处理）
+void CommitTextInput(Ctx& c)
+{
+    if (!c.textInput)
+        return;
+    std::wstring text = c.textBuf;
+    const POINT pos = c.textPos;
+    StopTextInput(c);
+
+    if (text.empty())
+        return;
+    if (text.size() > 200)
+        text.resize(200);
+
+    Op op;
+    op.tool  = AnnotateText;
+    op.color = AnnotateColorAt(c.style.color);
+    op.width = TextSizeInImage(c);
+    op.pts.push_back(pos);
+    op.text  = std::move(text);
+    Commit(c, std::move(op));
+}
+
+// 提交一个序号徽章：编号 = 当前已有序号图形数 + 1（不用独立计数器，
+// 撤销后再点才能得到正确的编号）
+void CommitNumber(Ctx& c, POINT imgPt)
+{
+    int count = 0;
+    for (const Op& o : c.ops)
+        if (o.tool == AnnotateNumber)
+            ++count;
+
+    Op op;
+    op.tool   = AnnotateNumber;
+    op.color  = AnnotateColorAt(c.style.color);
+    op.width  = NumberRadiusInImage(c);
+    op.pts.push_back(imgPt);
+    op.number = count + 1;
+    Commit(c, std::move(op));
+}
+
+// 按 UTF-16 码元安全地删掉最后一个字符（emoji 等代理对不会被切成半个）
+void BackspaceText(Ctx& c)
+{
+    if (c.textBuf.empty())
+        return;
+    c.textBuf.pop_back();
+    if (!c.textBuf.empty())
+    {
+        const wchar_t last = c.textBuf.back();
+        if (last >= 0xD800 && last <= 0xDBFF && c.textBuf.size() >= 2)
+            c.textBuf.pop_back();
+    }
+}
+
+// ---------------------------------------------------------------------------
 // 窗口过程
 // ---------------------------------------------------------------------------
 LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
@@ -1069,10 +1391,23 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
     case WM_TIMER:
         if (wp == kEscTimer)
         {
+            // 输入态下 Esc 归文字输入用（取消这段文字），不能在这里取消整次标注
             const bool down = (GetAsyncKeyState(VK_ESCAPE) & 0x8000) != 0;
-            if (down && !c->escDown)
+            if (down && !c->escDown && !c->textInput)
                 Cancel(*c);
             c->escDown = down;
+
+            // 光标闪烁：复用同一个 50ms 定时器，每 500ms 翻转一次
+            if (c->textInput)
+            {
+                const ULONGLONG now = GetTickCount64();
+                if (now - c->caretTick >= 500)
+                {
+                    c->caretTick = now;
+                    c->caretOn = !c->caretOn;
+                    DrawTextInput(*c);
+                }
+            }
         }
         return 0;
 
@@ -1080,6 +1415,16 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
     {
         const bool ctrl  = (GetKeyState(VK_CONTROL) & 0x8000) != 0;
         const bool shift = (GetKeyState(VK_SHIFT) & 0x8000) != 0;
+
+        // 输入态优先：这里的 Enter/Esc 是「确认/取消这段文字」，不是「完成/取消标注」
+        if (c->textInput)
+        {
+            if (wp == VK_RETURN)  { CommitTextInput(*c); return 0; }
+            if (wp == VK_ESCAPE)  { StopTextInput(*c);   return 0; }
+            if (wp == VK_BACK)    { BackspaceText(*c); DrawTextInput(*c); return 0; }
+            return 0;   // 其余按键交给 WM_CHAR / 输入法
+        }
+
         if (wp == VK_RETURN)   { Finish(*c); return 0; }
         if (wp == VK_ESCAPE)   { Cancel(*c); return 0; }
         if (ctrl && (wp == 'Z' || wp == 'Y'))
@@ -1104,6 +1449,21 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
             return 0;
 
         const POINT ip = ClientToImage(*c, pt);
+
+        // 文字 / 序号只响应单击，不走拖拽预览那条路径
+        if (c->style.tool == AnnotateText)
+        {
+            if (c->textInput)
+                CommitTextInput(*c);   // 点到别处 = 先提交上一段输入
+            StartTextInput(*c, ip);
+            return 0;
+        }
+        if (c->style.tool == AnnotateNumber)
+        {
+            CommitNumber(*c, ip);
+            return 0;
+        }
+
         c->dragging = true;
         c->ptDown   = ip;
         c->ptCur    = ip;
@@ -1111,6 +1471,57 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         c->stroke.push_back(ip);
         SetCapture(hwnd);
         UpdatePreview(*c);   // 按下即画起点圆点，不必等到第一次移动
+        return 0;
+    }
+
+    case WM_CHAR:
+    {
+        // 输入态下收字符（ASCII 直接由 WM_CHAR 送来；中文走 WM_IME_COMPOSITION）
+        if (!c->textInput)
+            return 0;
+        if (wp < 0x20 && wp != 0x09)
+            return 0;
+        if (c->textBuf.size() >= 200)
+            return 0;
+        c->textBuf.push_back((wchar_t)wp);
+        DrawTextInput(*c);
+        return 0;
+    }
+
+    case WM_IME_STARTCOMPOSITION:
+    case WM_IME_ENDCOMPOSITION:
+        if (c->textInput)
+        {
+            c->imeComp.clear();
+            DrawTextInput(*c);
+            return 0;
+        }
+        return 0;
+
+    case WM_IME_COMPOSITION:
+    {
+        // 只关心「结果串」：组合过程中的临时串留在输入法自己的候选窗里
+        if (!c->textInput || !(lp & GCS_RESULTSTR))
+            return 0;
+        HIMC himc = ImmGetContext(hwnd);
+        if (!himc)
+            return 0;
+        const LONG need = ImmGetCompositionStringW(himc, GCS_RESULTSTR, nullptr, 0);
+        if (need > 0)
+        {
+            std::wstring got((size_t)(need / (LONG)sizeof(wchar_t)), L'\0');
+            const LONG got2 = ImmGetCompositionStringW(himc, GCS_RESULTSTR,
+                                                       &got[0], (DWORD)got.size() * sizeof(wchar_t));
+            if (got2 > 0)
+            {
+                got.resize((size_t)(got2 / (LONG)sizeof(wchar_t)));
+                for (size_t i = 0; i < got.size() && c->textBuf.size() < 200; ++i)
+                    c->textBuf.push_back(got[i]);
+            }
+        }
+        ImmReleaseContext(hwnd, himc);
+        c->imeComp.clear();
+        DrawTextInput(*c);
         return 0;
     }
 
@@ -1172,6 +1583,11 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
     }
 
     case WM_DESTROY:
+        // 输入法必须在窗口销毁前解绑：否则上下文会挂在一个已销毁的窗口上
+        if (c && c->textInput)
+            StopTextInput(*c);
+        else if (c)
+            ImmAssociateContext(hwnd, nullptr);
         // 不能 PostQuitMessage：这里只是模态子窗口，退出标志一旦留在主线程队列，
         // 主循环的下一次 GetMessage 会立刻返回 0，整个程序跟着退出
         return 0;
@@ -1261,7 +1677,9 @@ bool RunAnnotator(HINSTANCE hinst, const ImageBGRA& src, ImageBGRA& out,
     // 标注窗口只需鼠标与少量快捷键，没有任何文字输入需求：必须解绑 IME。
     // 不解绑时窗口取焦点会让第三方输入法（实测豆包 tsf-oime-core.dll）在 TSF 侧
     // 崩溃，且崩的是本进程。仅缓解而非根治，与框选遮罩同一策略
-    ImmAssociateContext(hwnd, nullptr);
+    // 保存原输入法上下文：文字工具需要临时接回来（见 StartTextInput）。
+    // 平时必须保持解绑状态，否则第三方输入法可能在 TSF 侧崩掉整个进程
+    c.savedImc = ImmAssociateContext(hwnd, nullptr);
 
     const UINT dpi = GetDpiForWindow(hwnd);
     c.s100 = dpi ? (int)(dpi * 100 / 96) : 100;
