@@ -55,11 +55,40 @@ struct Settings
     int          sysVolume      = 100;  // 系统声音增益 %（0..200，100 = 原音量）
     int          micVolume      = 100;  // 麦克风增益 %（0..200，100 = 原音量）
     int          audioBitrate   = 192;  // AAC 音频码率 kbps：96 / 128 / 192 / 256
+    // 系统声音与麦克风各写一条音轨（MP4 支持多音轨，后期可单独调音量/静音）。
+    // 关闭时两路在写入前混成一条（默认，兼容性最好；单轨 MP4 到处能播）
+    bool         dualAudio      = false;
+    // 关键帧间隔（秒）：GOP = fps × gopSec。剪辑/推流/网页拖动定位都要求更密的关键帧，
+    // 录屏默认 2 秒（体积与可拖动性折中）。取值 1..10
+    int          gopSec         = 2;
     bool         includeCursor  = true; // 画面含鼠标指针
     int          captureSource  = CapMonitor; // CapSource：显示器 / 窗口 / 区域
     std::wstring captureMonitorDevice = L"";  // 显示器设备名（如 \\.\DISPLAY1，空 = 主显示器）
     int          recDelaySec    = 0;    // 开始录制前的延时秒数（0 = 立即）
     bool         openFolderAfterRec = false;  // 录制保存完成后打开文件位置
+    // 分段录制（分钟）：0 = 不分段。到点自动结束当前分片并接着录下一片，
+    // 每个分片都是独立可播的 MP4。崩溃/断电最多损失当前这一片，
+    // 长时间录制也不会因为一个损坏的索引丢掉整段。取值 0/10/30/60
+    int          segmentMin     = 0;
+    // 录制中在屏幕角落显示悬浮控制条（计时 / 暂停 / 麦克风静音 / 停止）
+    bool         showOverlayBar = true;
+    // 视频编码格式（RecVideoCodec：0=H.264 1=HEVC 2=AV1）。HEVC/AV1 需要系统
+    // 装了对应编码器（MFT），界面按 ProbeCodecSupport 的结果置灰不可用项
+    int          videoCodec     = 0;
+    // 崩溃容忍容器：用分片 MP4（fMP4）写盘，索引周期性落盘，进程被强杀/断电后
+    // 文件通常仍可播放。代价是个别老播放器不认 fMP4，故默认关闭
+    bool         fragmentedMp4  = false;
+
+    // ---- 音频增强（麦克风链路，见 src/audio/audio_fx.h）----
+    bool         micAgc         = false;  // 自动增益（AGC）
+    bool         micDenoise     = true;   // 噪声抑制（高通 + 噪声门）
+    bool         micEchoSuppress= false;  // 回声抑制（半双工侧链衰减，不是回声消除）
+    int          audioOffsetMs  = 0;      // 音画偏移（毫秒，-200..200，正数 = 音频延后）
+
+    // ---- 实时标注（见 src/ui/live_annot.h）----
+    std::wstring hotkeyAnnot    = L"Ctrl+Alt+A";  // 显示/隐藏实时标注层
+    int          liveAnnotTool  = 0;   // LiveAnnotTool
+    int          liveAnnotColor = 0;   // 调色板索引（与标注编辑器同源）
 
     // ---- 截图 ----
     std::wstring shotDir        = L"";   // 空 = 跟随 saveDir
@@ -78,6 +107,7 @@ struct Settings
     std::wstring hotkeyCapture  = L"Ctrl+Alt+S";   // 区域截图（占用则回退 Win+Shift+S）
     std::wstring hotkeyRecord   = L"Ctrl+Alt+R";   // 开始/停止录制
     std::wstring hotkeyShow     = L"Ctrl+Alt+C";   // 显示主窗口
+    std::wstring hotkeyPause    = L"Ctrl+Alt+P";   // 暂停 / 继续录制
 
     // ---- 通用 ----
     bool         autoStart      = false; // 开机自动启动（实际生效以注册表 HKCU Run 为准）

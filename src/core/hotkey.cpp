@@ -225,14 +225,16 @@ void HotkeyManager::Apply(HWND hwnd, Settings& s)
     Unregister();
     hwnd_ = hwnd;
 
-    // 三个热键必须互不相同：逐个绑定，与已生效者重复的（后注册者）解绑
-    const int ids[3] = { HK_CAPTURE_ID, HK_RECORD_ID, HK_SHOW_ID };
-    std::wstring* outs[3] = { &s.hotkeyCapture, &s.hotkeyRecord, &s.hotkeyShow };
-    std::wstring results[3];
-    bool oks[3] = { false, false, false };
+    // 所有热键必须互不相同：逐个绑定，与已生效者重复的（后注册者）解绑
+    constexpr int N = 5;
+    const int ids[N] = { HK_CAPTURE_ID, HK_RECORD_ID, HK_SHOW_ID, HK_PAUSE_ID, HK_ANNOT_ID };
+    std::wstring* outs[N] = { &s.hotkeyCapture, &s.hotkeyRecord, &s.hotkeyShow,
+                              &s.hotkeyPause, &s.hotkeyAnnot };
+    std::wstring results[N];
+    bool oks[N] = { false, false, false, false, false };
     std::string errors;
 
-    for (int i = 0; i < 3; ++i)
+    for (int i = 0; i < N; ++i)
     {
         std::wstring err;
         oks[i] = BindOne(hwnd, ids[i], *outs[i], results[i], err);
@@ -243,10 +245,10 @@ void HotkeyManager::Apply(HWND hwnd, Settings& s)
         if (!oks[i])
             errors += WideToUtf8Str(err) + "; ";
     }
-    for (int i = 0; i < 3; ++i)
+    for (int i = 0; i < N; ++i)
     {
         if (!oks[i]) continue;
-        for (int j = i + 1; j < 3; ++j)
+        for (int j = i + 1; j < N; ++j)
         {
             if (!oks[j]) continue;
             if (_wcsicmp(results[i].c_str(), results[j].c_str()) == 0)
@@ -263,12 +265,17 @@ void HotkeyManager::Apply(HWND hwnd, Settings& s)
     boundCapture_ = oks[0];
     boundRecord_  = oks[1];
     boundShow_    = oks[2];
+    boundPause_   = oks[3];
+    boundAnnot_   = oks[4];
     idCapture_ = oks[0] ? ids[0] : 0;
     idRecord_  = oks[1] ? ids[1] : 0;
     idShow_    = oks[2] ? ids[2] : 0;
+    idPause_   = oks[3] ? ids[3] : 0;
+    idAnnot_   = oks[4] ? ids[4] : 0;
 
-    LOG_INFO(L"全局热键生效值: 截图=%ls 录制=%ls 显示=%ls",
-             s.hotkeyCapture.c_str(), s.hotkeyRecord.c_str(), s.hotkeyShow.c_str());
+    LOG_INFO(L"全局热键生效值: 截图=%ls 录制=%ls 显示=%ls 暂停=%ls 标注=%ls",
+             s.hotkeyCapture.c_str(), s.hotkeyRecord.c_str(), s.hotkeyShow.c_str(),
+             s.hotkeyPause.c_str(), s.hotkeyAnnot.c_str());
     if (!errors.empty())
         // %hs = 窄串。宽字符格式串里 %s 对应 wchar_t*，传 std::string::c_str()
         // 会被当 UTF-16 读过缓冲末尾（heap 越界读，运气差直接崩）
@@ -282,5 +289,7 @@ void HotkeyManager::Unregister()
     if (idCapture_) { UnregisterHotKey(hwnd_, idCapture_); idCapture_ = 0; }
     if (idRecord_)  { UnregisterHotKey(hwnd_, idRecord_);  idRecord_  = 0; }
     if (idShow_)    { UnregisterHotKey(hwnd_, idShow_);    idShow_    = 0; }
-    boundCapture_ = boundRecord_ = boundShow_ = false;
+    if (idPause_)   { UnregisterHotKey(hwnd_, idPause_);   idPause_   = 0; }
+    if (idAnnot_)   { UnregisterHotKey(hwnd_, idAnnot_);   idAnnot_   = 0; }
+    boundCapture_ = boundRecord_ = boundShow_ = boundPause_ = boundAnnot_ = false;
 }

@@ -213,10 +213,19 @@ void FillDefaults(Settings& s)
     if (s.hotkeyCapture.empty())  s.hotkeyCapture  = L"Ctrl+Alt+S";
     if (s.hotkeyRecord.empty())   s.hotkeyRecord   = L"Ctrl+Alt+R";
     if (s.hotkeyShow.empty())     s.hotkeyShow     = L"Ctrl+Alt+C";
+    if (s.hotkeyPause.empty())    s.hotkeyPause    = L"Ctrl+Alt+P";
+    if (s.hotkeyAnnot.empty())    s.hotkeyAnnot    = L"Ctrl+Alt+A";
     ClampInt(s.fps, 15, 120, 60);
     ClampInt(s.recResolution, 0, RecResCount - 1, RecResNative);
     ClampInt(s.bitrateMbps, 0, 200, 0);
     ClampInt(s.audioBitrate, 64, 320, 192);
+    // GOP 1..10 秒：0 或负数会让 MF 的关键帧间隔退化（可能每帧都是 I 帧），
+    // 过大则拖动定位非常迟钝，都不该从手改配置里生效
+    ClampInt(s.gopSec, 1, 10, 2);
+    // 分段只支持固定几档；手改出来的其它值按「不分段」处理，避免出现 3 秒一片
+    if (s.segmentMin != 0 && s.segmentMin != 10 &&
+        s.segmentMin != 30 && s.segmentMin != 60)
+        s.segmentMin = 0;
     ClampInt(s.sysVolume, 0, 200, 100);
     ClampInt(s.micVolume, 0, 200, 100);
     ClampInt(s.captureSource, 0, CapSourceCount - 1, CapMonitor);
@@ -225,6 +234,14 @@ void FillDefaults(Settings& s)
     ClampInt(s.shotAnnotTool,  0, AnnotateToolCount - 1,      0);
     ClampInt(s.shotAnnotColor, 0, AnnotateColorCount() - 1,   0);
     ClampInt(s.shotAnnotWidth, 0, AnnotateWidthCount() - 1,   1);
+    // 编码格式：0=H.264 1=HEVC 2=AV1（RecVideoCodec）。本机没有该格式编码器时
+    // 录制入口会回退 H.264，故这里只做取值范围钳制
+    ClampInt(s.videoCodec, 0, 2, 0);
+    // 音画偏移 ±200ms：正数 = 音频延后（USB 麦克风常见固定延迟）
+    ClampInt(s.audioOffsetMs, -200, 200, 0);
+    // 实时标注样式（LiveAnnotTool 共 5 项、调色板 8 色，与标注编辑器同源）
+    ClampInt(s.liveAnnotTool, 0, 4, 0);
+    ClampInt(s.liveAnnotColor, 0, 7, 0);
     ClampInt(s.lastPage, 0, 3, 0);
     ClampInt(s.windowW, 900, 3840, 1080);
     ClampInt(s.windowH, 600, 2160, 700);
@@ -326,6 +343,8 @@ bool LoadSettings(Settings& s)
             else if (key == "hotkeyCapture") s.hotkeyCapture = wv;
             else if (key == "hotkeyRecord")  s.hotkeyRecord  = wv;
             else if (key == "hotkeyShow")    s.hotkeyShow    = wv;
+        else if (key == "hotkeyPause")   s.hotkeyPause   = wv;
+            else if (key == "hotkeyAnnot")   s.hotkeyAnnot   = wv;
             else if (key == "sysAudioDevice") s.sysAudioDevice = wv;
             else if (key == "micDevice")     s.micDevice     = wv;
             else if (key == "captureMonitorDevice") s.captureMonitorDevice = wv;
@@ -356,6 +375,18 @@ bool LoadSettings(Settings& s)
                                         s.withSystemAudio = (val == "true");
             // withMic 由 SaveSettings 写出，此前漏了读取分支导致麦克风开关无法持久化
             else if (key == "withMic")     s.withMic      = (val == "true");
+            else if (key == "dualAudio")   s.dualAudio    = (val == "true");
+            else if (key == "showOverlayBar") s.showOverlayBar = (val == "true");
+            else if (key == "videoCodec")    s.videoCodec    = atoi(val.c_str());
+            else if (key == "fragmentedMp4") s.fragmentedMp4 = (val == "true");
+            else if (key == "micAgc")        s.micAgc        = (val == "true");
+            else if (key == "micDenoise")    s.micDenoise    = (val == "true");
+            else if (key == "micEchoSuppress") s.micEchoSuppress = (val == "true");
+            else if (key == "audioOffsetMs") s.audioOffsetMs = atoi(val.c_str());
+            else if (key == "liveAnnotTool") s.liveAnnotTool = atoi(val.c_str());
+            else if (key == "liveAnnotColor") s.liveAnnotColor = atoi(val.c_str());
+            else if (key == "gopSec")      s.gopSec       = atoi(val.c_str());
+            else if (key == "segmentMin")  s.segmentMin   = atoi(val.c_str());
             else if (key == "includeCursor") s.includeCursor= (val == "true");
             else if (key == "openFolderAfterRec") s.openFolderAfterRec = (val == "true");
             else if (key == "hwEncode")      s.hwEncode     = (val == "true");
@@ -405,6 +436,8 @@ bool SaveSettings(const Settings& s)
     fprintf(f, "  \"hotkeyCapture\": \"%s\",\n", JsonEscape(s.hotkeyCapture).c_str());
     fprintf(f, "  \"hotkeyRecord\": \"%s\",\n",  JsonEscape(s.hotkeyRecord).c_str());
     fprintf(f, "  \"hotkeyShow\": \"%s\",\n",    JsonEscape(s.hotkeyShow).c_str());
+    fprintf(f, "  \"hotkeyPause\": \"%s\",\n",   JsonEscape(s.hotkeyPause).c_str());
+    fprintf(f, "  \"hotkeyAnnot\": \"%s\",\n",   JsonEscape(s.hotkeyAnnot).c_str());
     fprintf(f, "  \"sysAudioDevice\": \"%s\",\n", JsonEscape(s.sysAudioDevice).c_str());
     fprintf(f, "  \"micDevice\": \"%s\",\n",    JsonEscape(s.micDevice).c_str());
     fprintf(f, "  \"captureMonitorDevice\": \"%s\",\n", JsonEscape(s.captureMonitorDevice).c_str());
@@ -419,6 +452,18 @@ bool SaveSettings(const Settings& s)
     fprintf(f, "  \"sysVolume\": %d,\n",       s.sysVolume);
     fprintf(f, "  \"micVolume\": %d,\n",       s.micVolume);
     fprintf(f, "  \"audioBitrate\": %d,\n",     s.audioBitrate);
+    fprintf(f, "  \"dualAudio\": %s,\n",      s.dualAudio ? "true" : "false");
+    fprintf(f, "  \"gopSec\": %d,\n",         s.gopSec);
+    fprintf(f, "  \"segmentMin\": %d,\n",     s.segmentMin);
+    fprintf(f, "  \"showOverlayBar\": %s,\n", s.showOverlayBar ? "true" : "false");
+    fprintf(f, "  \"videoCodec\": %d,\n",     s.videoCodec);
+    fprintf(f, "  \"fragmentedMp4\": %s,\n",  s.fragmentedMp4 ? "true" : "false");
+    fprintf(f, "  \"micAgc\": %s,\n",         s.micAgc ? "true" : "false");
+    fprintf(f, "  \"micDenoise\": %s,\n",     s.micDenoise ? "true" : "false");
+    fprintf(f, "  \"micEchoSuppress\": %s,\n", s.micEchoSuppress ? "true" : "false");
+    fprintf(f, "  \"audioOffsetMs\": %d,\n",  s.audioOffsetMs);
+    fprintf(f, "  \"liveAnnotTool\": %d,\n",  s.liveAnnotTool);
+    fprintf(f, "  \"liveAnnotColor\": %d,\n", s.liveAnnotColor);
     fprintf(f, "  \"includeCursor\": %s,\n",    s.includeCursor ? "true" : "false");
     fprintf(f, "  \"openFolderAfterRec\": %s,\n", s.openFolderAfterRec ? "true" : "false");
     fprintf(f, "  \"shotAutoCopy\": %s,\n",    s.shotAutoCopy ? "true" : "false");

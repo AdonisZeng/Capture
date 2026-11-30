@@ -24,7 +24,7 @@ constexpr int   kPageCount = 3;
 const char* const kPageNames[kPageCount] = { "截屏", "录屏", "设置" };
 
 // 热键编辑缓冲（与设置页共用，SetHotkeyText 会同步实际生效值）
-constexpr int kHotkeyCount = 3;
+constexpr int kHotkeyCount = 5;   // 截图 / 录制 / 显示 / 暂停 / 实时标注
 char g_hkEdit[kHotkeyCount][64] = {};
 // 正在捕获按键的热键行（-1 = 无）。点「更改」后进入，捕获成功自动应用，
 // Esc/切页/再点取消。主循环据此吞掉 WM_HOTKEY，避免按到旧组合误触
@@ -100,14 +100,19 @@ void UiApp::Shutdown()
 }
 
 void UiApp::SetHotkeyText(const std::wstring& capture, const std::wstring& record,
-                          const std::wstring& show)
+                          const std::wstring& show, const std::wstring& pause,
+                          const std::wstring& annot)
 {
     ctx_.hotkeyCapture = capture;
     ctx_.hotkeyRecord = record;
     ctx_.hotkeyShow = show;
+    ctx_.hotkeyPause = pause;
+    ctx_.hotkeyAnnot = annot;
     CopyToBuf(g_hkEdit[0], sizeof(g_hkEdit[0]), capture);
     CopyToBuf(g_hkEdit[1], sizeof(g_hkEdit[1]), record);
     CopyToBuf(g_hkEdit[2], sizeof(g_hkEdit[2]), show);
+    CopyToBuf(g_hkEdit[3], sizeof(g_hkEdit[3]), pause);
+    CopyToBuf(g_hkEdit[4], sizeof(g_hkEdit[4]), annot);
 }
 
 bool UiApp::ConsumeHotkeyDirty()
@@ -572,28 +577,30 @@ void DrawUpdatePopup(const UiContext& ctx)
 // ---------------------------------------------------------------------------
 namespace {
 
-// 三行热键统一应用：校验 -> 写配置 -> 通知主循环重注册 -> 落盘。
+// 全部热键统一应用：校验 -> 写配置 -> 通知主循环重注册 -> 落盘。
 // 手动输入的「应用并保存」与按键捕获的自动应用走同一入口
 bool ApplyAllHotkeys(const UiContext& ctx)
 {
     Settings& cfg = *ctx.cfg;
     AppState& st = *ctx.st;
-    std::wstring texts[kHotkeyCount] = {
-        Utf8ToWide(g_hkEdit[0]),
-        Utf8ToWide(g_hkEdit[1]),
-        Utf8ToWide(g_hkEdit[2]),
+    // 目标字段与 g_hkEdit 必须逐项对齐；按 kHotkeyCount 循环而不是手写初始化列表，
+    // 否则新增一项热键时漏写一个元素，空串会在这里校验失败、整页热键都保存不了
+    std::wstring* dst[kHotkeyCount] = {
+        &cfg.hotkeyCapture, &cfg.hotkeyRecord, &cfg.hotkeyShow,
+        &cfg.hotkeyPause,   &cfg.hotkeyAnnot,
     };
+    std::wstring texts[kHotkeyCount];
     for (int i = 0; i < kHotkeyCount; ++i)
     {
+        texts[i] = Utf8ToWide(g_hkEdit[i]);
         if (!HotkeyManager::IsValidText(texts[i]))
         {
             st.errPopup = "热键格式无法识别，请参照下方说明";
             return false;
         }
     }
-    cfg.hotkeyCapture = texts[0];
-    cfg.hotkeyRecord  = texts[1];
-    cfg.hotkeyShow    = texts[2];
+    for (int i = 0; i < kHotkeyCount; ++i)
+        *dst[i] = texts[i];
     *ctx.hotkeyDirty = true;
     SaveSettings(cfg);
     st.SetToast(L"热键设置已保存，正在重新注册…");
@@ -671,6 +678,8 @@ void DrawSettingsPage(const UiContext& ctx)
         CopyToBuf(g_hkEdit[0], sizeof(g_hkEdit[0]), cfg.hotkeyCapture);
         CopyToBuf(g_hkEdit[1], sizeof(g_hkEdit[1]), cfg.hotkeyRecord);
         CopyToBuf(g_hkEdit[2], sizeof(g_hkEdit[2]), cfg.hotkeyShow);
+        CopyToBuf(g_hkEdit[3], sizeof(g_hkEdit[3]), cfg.hotkeyPause);
+        CopyToBuf(g_hkEdit[4], sizeof(g_hkEdit[4]), cfg.hotkeyAnnot);
     }
 
     PageTitle("设置", "全局快捷键在窗口隐藏时依然生效；与应用冲突时会自动回退");
@@ -706,6 +715,8 @@ void DrawSettingsPage(const UiContext& ctx)
         { "区域截图", "移动选窗口 / 拖拽选区域", ctx.hotkeyCapture.c_str(), g_hkEdit[0] },
         { "开始 / 停止录制", "再次按下则结束当前录制", ctx.hotkeyRecord.c_str(),  g_hkEdit[1] },
         { "显示主窗口", "从托盘恢复窗口",           ctx.hotkeyShow.c_str(),    g_hkEdit[2] },
+        { "暂停 / 继续录制", "仅在录制中有效",       ctx.hotkeyPause.c_str(),   g_hkEdit[3] },
+        { "实时标注", "录制中显示/隐藏屏幕标注层", ctx.hotkeyAnnot.c_str(),   g_hkEdit[4] },
     };
 
     for (int i = 0; i < kHotkeyCount; ++i)

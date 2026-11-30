@@ -9,6 +9,8 @@ struct Settings;
 #define HK_CAPTURE_ID 1   // 触发截图
 #define HK_RECORD_ID  2   // 开始/停止录制
 #define HK_SHOW_ID    3   // 显示主窗口
+#define HK_PAUSE_ID   4   // 暂停 / 继续录制
+#define HK_ANNOT_ID   5   // 显示/隐藏录制中的实时标注层
 
 class HotkeyManager
 {
@@ -21,6 +23,8 @@ public:
     bool IsCaptureBound() const { return boundCapture_; }
     bool IsRecordBound()  const { return boundRecord_; }
     bool IsShowBound()    const { return boundShow_; }
+    bool IsPauseBound()   const { return boundPause_; }
+    bool IsAnnotBound()   const { return boundAnnot_; }
 
     // "Ctrl+Alt+S" -> (mods, vk)。支持 Ctrl/Alt/Shift/Win + A-Z 0-9 F1-F12 Space Insert Delete
     static bool Parse(const std::wstring& text, UINT& mods, UINT& vk);
@@ -36,6 +40,7 @@ private:
     static bool BindOne(HWND hwnd, int id, const std::wstring& text,
                         std::wstring& out, std::wstring& err);
     HWND hwnd_ = nullptr;
-    int  idCapture_ = 0, idRecord_ = 0, idShow_ = 0;
-    bool boundCapture_ = false, boundRecord_ = false, boundShow_ = false;
+    int  idCapture_ = 0, idRecord_ = 0, idShow_ = 0, idPause_ = 0, idAnnot_ = 0;
+    bool boundCapture_ = false, boundRecord_ = false, boundShow_ = false, boundPause_ = false;
+    bool boundAnnot_   = false;
 };

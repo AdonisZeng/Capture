@@ -43,6 +43,27 @@ const int kSrcValues[] = { CapMonitor, CapWindow, CapRegion };
 const char* const kDelayItems[] = { "立即开始", "延时 3 秒", "延时 5 秒", "延时 10 秒" };
 const int kDelayValues[] = { 0, 3, 5, 10 };
 
+// 关键帧间隔：剪辑/推流/网页拖动定位都要求更密的关键帧；
+// 1 秒体积最大、10 秒体积最省但拖动定位很迟钝
+const char* const kGopItems[] = { "1 秒（便于剪辑）", "2 秒（推荐）",
+                                  "5 秒", "10 秒（体积最小）" };
+const int kGopValues[] = { 1, 2, 5, 10 };
+
+// 编码格式（RecVideoCodec）：顺序与枚举值一一对应，不可重排
+const char* const kCodecItems[] = { "H.264（兼容性最好）", "H.265 / HEVC（体积小 30~50%）",
+                                    "AV1（体积最小）" };
+const int kCodecValues[] = { RecCodecH264, RecCodecHevc, RecCodecAv1 };
+
+// 音画偏移：USB 麦克风的固定延迟通常在百毫秒级，给出常用档位而不是自由输入
+const char* const kOffsetItems[] = { "-200 ms", "-100 ms", "-50 ms", "0（默认）",
+                                     "+50 ms", "+100 ms", "+200 ms" };
+const int kOffsetValues[] = { -200, -100, -50, 0, 50, 100, 200 };
+
+// 分段录制：0 = 不分段。分段后每个分片都是独立可播的 MP4，
+// 崩溃/断电最多损失当前这一片
+const char* const kSegItems[] = { "不分段", "每 10 分钟", "每 30 分钟", "每 60 分钟" };
+const int kSegValues[] = { 0, 10, 30, 60 };
+
 // 数组元素个数，避免 items/values 两张表长度对不上
 template <typename T, size_t N>
 constexpr int CountOf(const T (&)[N]) { return (int)N; }
@@ -67,6 +88,19 @@ const std::wstring& HardwareEncoderName()
         name = ProbeHardwareEncoderName();
     }
     return name;
+}
+
+// 各编码格式的可用性探测要枚举系统 MFT（数十毫秒），只做一次并缓存
+const CodecSupport& CodecSupportCached()
+{
+    static CodecSupport cs;
+    static bool probed = false;
+    if (!probed)
+    {
+        probed = true;
+        cs = ProbeCodecSupport(true);
+    }
+    return cs;
 }
 
 void EnsureBufs(Settings& cfg)
@@ -256,8 +290,9 @@ void DrawRecordPage(const UiContext& ctx)
     const float leftW = (fullW - gap) * 0.58f;
     // 标签列宽由最长标签实测得出，改文案或字号后不会错位
     static const char* const kFormLabels[] = { "目录", "文件名", "帧率", "分辨率", "码率",
+                                               "关键帧", "分段",
                                                "输出设备", "麦克风", "音量", "音频码率" };
-    const float labelW = MeasureLabelColumn(kFormLabels, 9);
+    const float labelW = MeasureLabelColumn(kFormLabels, CountOf(kFormLabels));
     const float btnH = Control::ButtonLg;
     // 底部固定区：输出概要两行小字 + 主按钮
     const float sumH = TextLineH(FontSmall) * 2.0f;
@@ -418,6 +453,30 @@ void DrawRecordPage(const UiContext& ctx)
         }
     }
 
+    // 分段录制：长时间录制时把文件切成多个独立可播的 MP4，
+    // 崩溃/断电最多损失当前一片；录制中改变分辨率也会自动切分而不是整段中止
+    ImGui::Dummy(ImVec2(0.0f, Space::Xs + 2.0f));
+    {
+        int idx = ValueToIndex(kSegValues, CountOf(kSegValues), cfg.segmentMin, 0);
+        if (ComboRow("recseg", "分段", labelW, kSegItems, CountOf(kSegItems), &idx))
+        {
+            cfg.segmentMin = kSegValues[idx];
+            SaveSettings(cfg);
+        }
+        if (cfg.segmentMin > 0)
+        {
+            char segHint[160];
+            snprintf(segHint, sizeof(segHint),
+                     "每 %d 分钟自动另起一个文件，文件名自动追加 _2、_3…；",
+                     cfg.segmentMin);
+            HintText(segHint);
+        }
+        else
+        {
+            HintText("单个文件录制；录制中改变分辨率会自动切分为两段");
+        }
+    }
+
     ImGui::Dummy(ImVec2(0.0f, Space::Xs + 2.0f));
     if (ToggleRow("openfolder", "完成后打开文件位置", &cfg.openFolderAfterRec))
         SaveSettings(cfg);
@@ -522,6 +581,18 @@ void DrawRecordPage(const UiContext& ctx)
         }
     }
 
+    // 关键帧间隔（GOP）：影响体积、剪辑可用性与播放器拖动定位的响应
+    ImGui::Dummy(ImVec2(0.0f, Space::Xs + 2.0f));
+    {
+        int idx = ValueToIndex(kGopValues, CountOf(kGopValues), cfg.gopSec, 1);
+        if (ComboRow("gop", "关键帧", labelW, kGopItems, CountOf(kGopItems), &idx))
+        {
+            cfg.gopSec = kGopValues[idx];
+            SaveSettings(cfg);
+        }
+        HintText("关键帧越密越便于剪辑与拖动定位，体积也越大；录屏建议 2 秒");
+    }
+
     // ---- 音频与画面 ----
     SectionDivider();
     SectionTitle("音频与画面");
@@ -582,7 +653,39 @@ void DrawRecordPage(const UiContext& ctx)
         if (VolumeRow("micvol", "音量", labelW, &cfg.micVolume))
             SaveSettings(cfg);
         ImGui::ProgressBar(st.micLevel.load() / 100.0f, ImVec2(-1.0f, 6.0f), "");
-        HintText("两路同时开启会自动混音并压到同一条音轨；麦克风未做回声消除，外放时可能有回声");
+        HintText("两路同时开启会自动混音并压到同一条音轨");
+
+        // ---- 麦克风增强链（audio/audio_fx.h）----
+        ImGui::Dummy(ImVec2(0.0f, Space::Sm));
+        SectionTitle("麦克风增强");
+        if (ToggleRow("micdenoise", "降噪（高通 + 噪声门）", &cfg.micDenoise))
+        {
+            SaveSettings(cfg);
+            st.SetToast(L"麦克风增强将在下次开始录制时生效");
+        }
+        if (ToggleRow("micagc", "自动增益（AGC）", &cfg.micAgc))
+        {
+            SaveSettings(cfg);
+            st.SetToast(L"麦克风增强将在下次开始录制时生效");
+        }
+        if (ToggleRow("micecho", "回声抑制（外放时压低麦克风）", &cfg.micEchoSuppress))
+        {
+            SaveSettings(cfg);
+            st.SetToast(L"麦克风增强将在下次开始录制时生效");
+        }
+        HintText("回声抑制是半双工侧链衰减（系统声音大时压低麦克风），不是真正的回声消除；"
+                 "外放录音建议戴耳机");
+        ImGui::Dummy(ImVec2(0.0f, Space::Xs));
+        {
+            int idx = ValueToIndex(kOffsetValues, CountOf(kOffsetValues), cfg.audioOffsetMs, 3);
+            if (ComboRow("aoffset", "音画偏移", labelW, kOffsetItems, CountOf(kOffsetItems), &idx))
+            {
+                cfg.audioOffsetMs = kOffsetValues[idx];
+                SaveSettings(cfg);
+                st.SetToast(L"音画偏移将在下次开始录制时生效");
+            }
+            HintText("部分 USB 麦克风有固定延迟：声音比画面慢时选负数，反之选正数");
+        }
     }
 
     // 上一次录制的音频异常提示（当次录制结束后仍可见，便于换设备重试）
@@ -610,6 +713,22 @@ void DrawRecordPage(const UiContext& ctx)
             st.wantMicTest = true;
     }
 
+    // ---- 双音轨 ----
+    // 两路都开时才有意义：各写一条音轨，后期能单独调音量/单独静音。
+    // 关闭时两路在写入前混成一条（兼容性最好，单轨 MP4 到处能播）
+    if (cfg.withSystemAudio && cfg.withMic)
+    {
+        ImGui::Dummy(ImVec2(0.0f, Space::Sm));
+        if (ToggleRow("dualaudio", "系统声音与麦克风各一条音轨", &cfg.dualAudio))
+        {
+            SaveSettings(cfg);
+            st.SetToast(L"音轨模式将在下次开始录制时生效");
+        }
+        HintText(cfg.dualAudio
+                     ? "两条音轨（系统声音 / 麦克风）分开保存，后期可单独调整；个别老播放器只播第一条"
+                     : "两路在写入前混成一条音轨，兼容性最好；需要单独调整请打开上面的开关");
+    }
+
     // ---- 音频码率（任一路开启才有意义）----
     if (cfg.withSystemAudio || cfg.withMic)
     {
@@ -621,6 +740,40 @@ void DrawRecordPage(const UiContext& ctx)
             SaveSettings(cfg);
         }
     }
+
+    // 编码格式：HEVC/AV1 同画质体积明显更小，但需要本机有对应编码器（MFT）。
+    // 探测结果只算一次；不可用的档位仍可选择，开始录制时会回退 H.264 并提示，
+    // 这样用户换机器/装扩展后不需要再改配置
+    ImGui::Dummy(ImVec2(0.0f, Space::Xs + 2.0f));
+    {
+        int idx = ValueToIndex(kCodecValues, CountOf(kCodecValues), cfg.videoCodec, 0);
+        if (ComboRow("codec", "编码格式", labelW, kCodecItems, CountOf(kCodecItems), &idx))
+        {
+            cfg.videoCodec = kCodecValues[idx];
+            SaveSettings(cfg);
+            st.SetToast(L"编码格式将在下次开始录制时生效");
+        }
+        const CodecSupport cs = CodecSupportCached();
+        std::string hint = "H.264 兼容性最好；HEVC 同画质约小 30~50%；AV1 更小但对播放器要求高。本机：";
+        hint += cs.available[RecCodecH264] ? "H.264 可用" : "H.264 不可用";
+        hint += cs.available[RecCodecHevc] ? "、HEVC 可用" : "、HEVC 不可用";
+        hint += cs.available[RecCodecAv1] ? "、AV1 可用" : "、AV1 不可用";
+        if (!cs.available[cfg.videoCodec < 0 || cfg.videoCodec >= RecCodecCount ? 0 : cfg.videoCodec])
+            hint += "（所选格式不可用，录制时会回退 H.264）";
+        HintText(hint.c_str());
+    }
+
+    // 崩溃容忍容器：fMP4 把索引周期性写进文件，进程被强杀/断电后仍多半能播。
+    // 代价是个别老播放器不认，故默认关闭；分段录制已能覆盖大部分事故
+    ImGui::Dummy(ImVec2(0.0f, Space::Xs + 2.0f));
+    if (ToggleRow("fmp4", "崩溃容忍容器（fMP4）", &cfg.fragmentedMp4))
+    {
+        SaveSettings(cfg);
+        st.SetToast(L"容器格式将在下次开始录制时生效");
+    }
+    HintText(cfg.fragmentedMp4
+                 ? "分片 MP4：异常退出/断电后文件通常仍可播放；个别老播放器可能不认"
+                 : "标准 MP4：兼容性最好，但录制异常中断时可能整段无法播放（可用分段降低损失）");
 
     ImGui::Dummy(ImVec2(0.0f, Space::Xs + 2.0f));
     if (ToggleRow("hwenc", "硬件加速编码", &cfg.hwEncode))
@@ -646,6 +799,44 @@ void DrawRecordPage(const UiContext& ctx)
         SaveSettings(cfg);
         st.wantCursorRefresh = true;
         st.SetToast(L"鼠标指针设置已实时生效");
+    }
+
+    // 悬浮控制条：录制中在屏幕角落显示计时与暂停/静音/停止，
+    // 不用切回主窗口就能控制（录屏软件最高频的抱怨点）
+    if (ToggleRow("overlaybar", "录制中显示悬浮控制条", &cfg.showOverlayBar))
+    {
+        SaveSettings(cfg);
+        st.SetToast(L"悬浮控制条设置将在下次开始录制时生效");
+    }
+    {
+        // 悬浮条只在「正在录制」时出现，且默认贴主显示器右上角——用户在空闲时
+        // 看不到它，很容易以为功能没生效。这里把出现条件与位置写出来，
+        // 并给一个「预览 5 秒」入口，不必真的开始录制就能确认它长什么样
+        char ovHint[192];
+        snprintf(ovHint, sizeof(ovHint),
+                 "开始录制后才会出现在主显示器右上角（可拖动）：计时 / 暂停 / 麦克风静音 / 停止。"
+                 "当前状态：%s",
+                 cfg.showOverlayBar ? "已开启" : "已关闭（打开后下次录制生效）");
+        HintText(ovHint);
+        ImGui::Dummy(ImVec2(0.0f, Space::Xs));
+        if (SecondaryButton("overlaypreview", "预览悬浮控制条（5 秒）",
+                            ImVec2(Control::BrowseBtn + 90.0f, Control::ButtonSm), nullptr))
+        {
+            if (!cfg.showOverlayBar)
+                st.SetToast(L"悬浮控制条当前是关闭状态，预览也会显示；真正录制前请先打开开关");
+            else
+                st.SetToast(L"悬浮控制条预览：5 秒后自动消失");
+            st.wantOverlayPreview = true;
+        }
+    }
+    {
+        // 实时标注同样只在录制中可用，且入口是热键——必须在这里写明，否则无从发现
+        const std::string hk = WideToUtf8Str(cfg.hotkeyAnnot);
+        char anHint[192];
+        snprintf(anHint, sizeof(anHint),
+                 "录制中按 %s 可在屏幕上直接画笔/画框/聚光灯，标注会一起录进视频；Esc 退出标注",
+                 hk.empty() ? "（热键未生效，请到设置页重新绑定）" : hk.c_str());
+        HintText(anHint);
     }
 
     if (busy)
@@ -760,6 +951,21 @@ void DrawRecordPage(const UiContext& ctx)
         ImGui::SameLine(0.0f, Space::Md);
         if (PrimaryButton("stop", "停止", ImVec2(bw2, btnH), Pal::Danger(), hkText))
             st.wantStopRecord = true;
+        // 麦克风静音：录制中才有意义。没有麦克风轨时按钮置灰（SecondaryButton
+        // 没有 enabled 参数，故用 PrimaryButton 的 enabled 语义更合适——这里仍用
+        // 次要按钮，但把点击结果按可用性丢弃，视觉上靠提示文字说明为何无效）
+        // 与悬浮控制条上的麦克风按钮同一条路（只改请求，状态在主循环里改）
+        const bool micOk = st.audioMicOk.load();
+        const char* micLabel = st.micMuted.load() ? "取消静音" : "麦克风静音";
+        if (SecondaryButton("micmute", micLabel, ImVec2(bw, Control::ButtonSm)))
+        {
+            if (micOk)
+                st.wantMicMuteToggle = true;
+        }
+        if (!micOk)
+            HintText("本次录制没有麦克风音轨，静音按钮无效");
+        else if (st.micMuted.load())
+            HintText("麦克风已静音：这条音轨写入的是静音，画面不受影响");
         if (st.paused)
             HintText("已暂停：画面与声音都不再写入文件");
     }
