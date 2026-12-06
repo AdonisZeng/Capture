@@ -204,8 +204,9 @@ void FillDefaults(Settings& s)
 {
     if (s.saveDir.empty())
         s.saveDir = DesktopDir();
-    if (s.shotDir.empty())
-        s.shotDir = s.saveDir;
+    // shotDir 为空 = 跟随 saveDir（见 SaveSettings 的注释与 ShotOutputDir()）。
+    // 这里刻意不把它填成 saveDir：填了之后「跟随」就变成一次性快照，
+    // 用户以后改录屏目录，截图仍写进旧目录，而界面上看不出任何区别
     if (s.recordPattern.empty())
         s.recordPattern = L"录制_{date}_{time}";
     if (s.shotPattern.empty())
@@ -218,6 +219,10 @@ void FillDefaults(Settings& s)
     ClampInt(s.fps, 15, 120, 60);
     ClampInt(s.recResolution, 0, RecResCount - 1, RecResNative);
     ClampInt(s.bitrateMbps, 0, 200, 0);
+    // 0 = 按分辨率自动，否则约定为 5..200 Mbps。手改成 1~4 会得到一个画质不可用
+    // 的文件（且界面预估会如实显示这个离谱的小码率），按「自动」处理更合理
+    if (s.bitrateMbps > 0 && s.bitrateMbps < 5)
+        s.bitrateMbps = 0;
     ClampInt(s.audioBitrate, 64, 320, 192);
     // GOP 1..10 秒：0 或负数会让 MF 的关键帧间隔退化（可能每帧都是 I 帧），
     // 过大则拖动定位非常迟钝，都不该从手改配置里生效

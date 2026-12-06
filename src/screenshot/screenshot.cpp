@@ -302,7 +302,11 @@ bool SaveImage(const std::wstring& path, const ImageBGRA& img, int format)
         return false;
     }
 
-    HANDLE hf = CreateFileW(path.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS,
+    // 先写同目录临时文件、写完再原子替换：直接 CREATE_ALWAYS 会在写失败时
+    // 把用户原本存在的文件截成 0 字节（「另存为」覆盖已有文件时尤其致命）
+    std::wstring tmpPath = path + L".tmp";
+    DeleteFileW(tmpPath.c_str());
+    HANDLE hf = CreateFileW(tmpPath.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS,
                             FILE_ATTRIBUTE_NORMAL, nullptr);
     if (hf == INVALID_HANDLE_VALUE)
     {
@@ -310,11 +314,18 @@ bool SaveImage(const std::wstring& path, const ImageBGRA& img, int format)
         return false;
     }
     DWORD written = 0;
-    BOOL ok = WriteFile(hf, buf.data(), read, &written, nullptr);
+    const BOOL ok = WriteFile(hf, buf.data(), read, &written, nullptr);
     CloseHandle(hf);
     if (!ok || written != read)
     {
         LOG_ERR(L"截屏: 写文件失败(0x%08lX)", GetLastError());
+        DeleteFileW(tmpPath.c_str());   // 不留半截文件
+        return false;
+    }
+    if (!MoveFileExW(tmpPath.c_str(), path.c_str(), MOVEFILE_REPLACE_EXISTING))
+    {
+        LOG_ERR(L"截屏: 替换目标文件失败(0x%08lX) %s", GetLastError(), path.c_str());
+        DeleteFileW(tmpPath.c_str());
         return false;
     }
     return true;
@@ -324,7 +335,17 @@ bool CopyToClipboard(const ImageBGRA& img)
 {
     if (!img.Valid())
         return false;
-    if (!OpenClipboard(nullptr))
+    // 剪贴板是全局单一资源，别的程序正在用时会打开失败。直接报错会让用户
+    // 白截一次图（「复制」的全部意义就是这次复制），故短暂重试几次。
+    // 本函数只在 UI 线程调用，最多阻塞约 100ms，可接受
+    bool opened = false;
+    for (int i = 0; i < 5 && !opened; ++i)
+    {
+        if (i > 0)
+            Sleep(20);
+        opened = OpenClipboard(nullptr) != FALSE;
+    }
+    if (!opened)
     {
         LOG_ERR(L"剪贴板: OpenClipboard 失败(0x%08lX)", GetLastError());
         return false;

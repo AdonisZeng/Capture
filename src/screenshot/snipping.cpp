@@ -1050,7 +1050,30 @@ void MosaicApply(SnipCtx& c, const RECT& fr)
     patch.rect = RECT{ x0, y0, x1, y1 };
     const size_t stride   = (size_t)c.frameW * 4;
     const size_t rowBytes = (size_t)(x1 - x0) * 4;
-    patch.pixels.resize(rowBytes * (size_t)(y1 - y0));
+    // 每块都保存原始像素用于撤销：连续拖几十块全屏矩形时内存可达数百 MB。
+    // 分配失败（或已累计过多）不该让整个进程 terminate —— 此时主窗口还处于
+    // SW_HIDE，用户只会看到程序直接消失。超预算就拒绝本次打码并留日志
+    constexpr size_t kPatchBudget = 256ull * 1024 * 1024;
+    const size_t needBytes = rowBytes * (size_t)(y1 - y0);
+    size_t usedBytes = 0;
+    for (const SnipCtx::MosaicPatch& p : c.mosaicPatches)
+        usedBytes += p.pixels.size();
+    if (needBytes > kPatchBudget || usedBytes + needBytes > kPatchBudget)
+    {
+        LOG_WARN(L"打码: 撤销缓冲已达上限(%zu MB), 本次打码未应用；"
+                 L"可先点「完成」提交当前结果再继续",
+                 (usedBytes + needBytes) / 1024 / 1024);
+        return;
+    }
+    try
+    {
+        patch.pixels.resize(needBytes);
+    }
+    catch (...)
+    {
+        LOG_ERR(L"打码: 撤销缓冲分配失败(%zu MB)", needBytes / 1024 / 1024);
+        return;
+    }
     for (int y = y0; y < y1; ++y)
     {
         const BYTE* s = c.frameBits + (size_t)y * stride + (size_t)x0 * 4;
@@ -1059,8 +1082,16 @@ void MosaicApply(SnipCtx& c, const RECT& fr)
 
     MosaicPixels(c.frameBits, (int)c.frameW, (int)c.frameH, patch.rect,
                  MosaicBlockPx(c));
-    c.mosaicPatches.push_back(std::move(patch));
-    MosaicSyncEdited(c, patch.rect);
+    try
+    {
+        c.mosaicPatches.push_back(std::move(patch));
+    }
+    catch (...)
+    {
+        LOG_ERR(L"打码: 撤销记录入栈失败");
+        return;
+    }
+    MosaicSyncEdited(c, c.mosaicPatches.back().rect);
 
     // 帧缓冲已被改写：把这块矩形并进 annotFrameRect（标注结果用的同一个字段）。
     // 用户之后拖动/缩放选区时 DropAnnotation 要按它从原始帧还原像素，
@@ -1783,6 +1814,10 @@ LRESULT CALLBACK SnipProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam)
                     c->dragging        = true;
                     c->movedBeyondSlop = true;
                     c->hasSel          = false;
+                    // full 必须一起清：上一次单击得到的是「整屏」（full = true），
+                    // 若不清，拉出新选区后返回时仍按整屏处理 —— 区域录制会静默
+                    // 变成整屏录制，截图则拿到整帧（用户以为框了个小区域）
+                    c->full            = false;
                     c->hasHover        = false;
                     c->hoverHwnd       = nullptr;
                     c->clickHadHover   = false;
@@ -2127,6 +2162,18 @@ LRESULT CALLBACK SnipProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam)
         return 1;
 
     case WM_DESTROY:
+        // 兜底：窗口被任何路径销毁（Alt+F4 走 WM_CLOSE → DestroyWindow）都必须让
+        // 模态循环看到「已结束」。原先这里直接 return，c.done 仍为 false，
+        // 而定时器随窗口消失，循环会永久卡在 WaitMessage()，表现为程序假死。
+        // 且外部销毁没有经过正常结束路径，此时 c.sel 往往还是空矩形：若只置
+        // done 不置 canceled，RunSnipping 会按「用户已确认」返回，截图存下一张
+        // 1x1 的图、区域录制退化成整屏。正常结束都先置了 done，故按 done 判断
+        if (c)
+        {
+            if (!c->done)
+                c->canceled = true;
+            c->done = true;
+        }
         return 0;
 
     default:
@@ -2152,7 +2199,8 @@ void ReleaseGdi(SnipCtx& c)
 // 对外入口
 // ---------------------------------------------------------------------------
 bool RunSnipping(HINSTANCE hinst, const ImageBGRA& frame, SnipSelection& out,
-                 bool windowPick, bool actionBar, AnnotateStyle* annotStyle)
+                 bool windowPick, bool actionBar, AnnotateStyle* annotStyle,
+                 const RECT* srcRect)
 {
     out = SnipSelection{};
     // 没有传标注样式时用一个临时对象：样式只用于预选工具/颜色/线宽，
@@ -2167,13 +2215,16 @@ bool RunSnipping(HINSTANCE hinst, const ImageBGRA& frame, SnipSelection& out,
     }
 
     // 遮罩铺满整个虚拟屏，让所有显示器一起压暗（原先只盖主显示器，多屏时其他屏毫无变化，
-    // 观感割裂）。底图仍来自与捕获模块同一台显示器（capture 用 MonitorFromPoint({0,0})）
+    // 观感割裂）。底图不一定来自主显示器：捕获源可以是任意显示器，也可以是某个窗口，
+    // 故这里优先用调用方给的真实来源矩形，取不到才退回主显示器（旧行为）
     MONITORINFO mi{ sizeof(mi) };
     HMONITOR hmon = MonitorFromPoint(POINT{ 0, 0 }, MONITOR_DEFAULTTOPRIMARY);
     if (!GetMonitorInfoW(hmon, &mi))
         mi.rcMonitor = RECT{ 0, 0, GetSystemMetrics(SM_CXSCREEN),
                                 GetSystemMetrics(SM_CYSCREEN) };
-    const RECT mon = mi.rcMonitor;
+    RECT mon = mi.rcMonitor;
+    if (srcRect && srcRect->right > srcRect->left && srcRect->bottom > srcRect->top)
+        mon = *srcRect;   // 冻结帧的真实屏幕位置（显示器矩形，或窗口的可见矩形）
 
     int vx = GetSystemMetrics(SM_XVIRTUALSCREEN);
     int vy = GetSystemMetrics(SM_YVIRTUALSCREEN);
@@ -2185,6 +2236,18 @@ bool RunSnipping(HINSTANCE hinst, const ImageBGRA& frame, SnipSelection& out,
         vy = mon.top;
         vw = mon.right - mon.left;
         vh = mon.bottom - mon.top;
+    }
+    // 来源界面可能超出虚拟屏（窗口跨屏/落在负坐标），把遮罩扩到能覆盖两者，
+    // 否则窗口的一部分会落在遮罩外，既看不到也框不到
+    {
+        const int x0 = std::min(vx, (int)mon.left);
+        const int y0 = std::min(vy, (int)mon.top);
+        const int x1 = std::max(vx + vw, (int)mon.right);
+        const int y1 = std::max(vy + vh, (int)mon.bottom);
+        vx = x0;
+        vy = y0;
+        vw = x1 - x0;
+        vh = y1 - y0;
     }
     if (vw <= 0 || vh <= 0)
     {
@@ -2231,13 +2294,29 @@ bool RunSnipping(HINSTANCE hinst, const ImageBGRA& frame, SnipSelection& out,
     // RebuildDim / 放大镜 / 打码 / 标注全都不需要改
     ImageBGRA virtualFrame;
     const ImageBGRA* srcFramePtr = &frame;
-    const bool multiMon = (vw != (mon.right - mon.left) || vh != (mon.bottom - mon.top) ||
-                           vx != mon.left || vy != mon.top);
+    bool multiMon = (vw != (mon.right - mon.left) || vh != (mon.bottom - mon.top) ||
+                     vx != mon.left || vy != mon.top);
+    // 多屏合成要一次性分配 3~4 张虚拟屏大小的缓冲（三屏 4K 约 265MB）。分配失败
+    // 会抛 bad_alloc 直接 terminate，而此时主窗口已 SW_HIDE，用户只看到程序消失。
+    // 故先试分配一次当「预检」：失败就退回「只有来源那块底图」的单屏路径。
+    // 真正的像素由下面 GetDIBits 填进来（这块预分配只是把失败提前到可控处）
+    if (multiMon)
+    {
+        try
+        {
+            virtualFrame.pixels.assign((size_t)vw * (size_t)vh * 4, 0);
+        }
+        catch (...)
+        {
+            LOG_WARN(L"多屏底图分配失败(%dx%d), 回退为仅来源显示器底图", vw, vh);
+            virtualFrame.Clear();
+            multiMon = false;
+        }
+    }
     if (multiMon)
     {
         virtualFrame.w = (UINT)vw;
         virtualFrame.h = (UINT)vh;
-        virtualFrame.pixels.assign((size_t)vw * (size_t)vh * 4, 0);
         HDC screen = GetDC(nullptr);
         HDC mem = CreateCompatibleDC(screen);
         // 先铺桌面快照：整块虚拟屏一次 BitBlt（负坐标由源点参数处理）
@@ -2255,11 +2334,18 @@ bool RunSnipping(HINSTANCE hinst, const ImageBGRA& frame, SnipSelection& out,
             {
                 memcpy(fb, frame.pixels.data(), frame.pixels.size());
                 HGDIOBJ oldF = SelectObject(frameDc, fbm);
+                // 冻结帧按「来源矩形」摆放（mon 已替换成真实来源），窗口来源时
+                // 这里是窗口的屏幕矩形；尺寸与帧不一致才缩放（窗口跨屏被夹过时）
                 const int dstX = mon.left - vx;
                 const int dstY = mon.top - vy;
+                const int dstW = mon.right - mon.left;
+                const int dstH = mon.bottom - mon.top;
                 SetStretchBltMode(mem, COLORONCOLOR);
-                StretchBlt(mem, dstX, dstY, mon.right - mon.left, mon.bottom - mon.top,
-                           frameDc, 0, 0, (int)frame.w, (int)frame.h, SRCCOPY);
+                if (dstW == (int)frame.w && dstH == (int)frame.h)
+                    BitBlt(mem, dstX, dstY, dstW, dstH, frameDc, 0, 0, SRCCOPY);
+                else
+                    StretchBlt(mem, dstX, dstY, dstW, dstH,
+                               frameDc, 0, 0, (int)frame.w, (int)frame.h, SRCCOPY);
                 SelectObject(frameDc, oldF);
             }
             if (fbm) DeleteObject(fbm);
@@ -2477,6 +2563,10 @@ bool RunSnipping(HINSTANCE hinst, const ImageBGRA& frame, SnipSelection& out,
                 TranslateMessage(&msg);
                 DispatchMessageW(&msg);
             }
+            // 注意：别的窗口的消息（托盘/热键/第二个实例唤醒）在这里被丢弃是
+            // 有意的——不能直接 PostMessage 重投，那会被下一轮 PeekMessage 立刻
+            // 取走再重投，形成死循环把 CPU 占满。用户点托盘「退出」需要先结束
+            // 框选（Esc/右键），这一点与改动前一致，属于既有取舍
         }
         else
         {

@@ -1,6 +1,7 @@
 #include "capture.h"
 #include "core/log.h"
 #include <dxgi1_2.h>
+#include <dwmapi.h>
 #include <algorithm>
 #include <atomic>
 #include <cwchar>
@@ -28,6 +29,13 @@ bool ScreenCapture::StartForMonitor(HMONITOR hmon, ID3D11Device* device, bool in
 {
     if (!hmon)
         hmon = MonitorFromPoint({ 0, 0 }, MONITOR_DEFAULTTOPRIMARY);
+    // 记下来源显示器矩形：框选遮罩要把冻结帧摆到正确的位置上（多屏下主显示器
+    // 未必是帧的来源，硬套主显示器矩形会让底图与选区整体错位）
+    MONITORINFO mi{ sizeof(mi) };
+    RECT srcRect{};
+    const bool haveRect = GetMonitorInfoW(hmon, &mi) != FALSE;
+    if (haveRect)
+        srcRect = mi.rcMonitor;
     try
     {
         auto interop = get_activation_factory<GraphicsCaptureItem,
@@ -36,7 +44,8 @@ bool ScreenCapture::StartForMonitor(HMONITOR hmon, ID3D11Device* device, bool in
         check_hresult(interop->CreateForMonitor(
             hmon, guid_of<GraphicsCaptureItem>(), itemInspectable.put_void()));
         auto item = itemInspectable.as<GraphicsCaptureItem>();
-        return StartWithItem(item, device, includeCursor, std::move(onFrame), L"显示器", err);
+        return StartWithItem(item, device, includeCursor, std::move(onFrame), L"显示器", err,
+                             haveRect ? &srcRect : nullptr);
     }
     catch (hresult_error const& e)
     {
@@ -74,7 +83,21 @@ bool ScreenCapture::StartForWindow(HWND hwnd, ID3D11Device* device, bool include
         wchar_t title[128] = {};
         GetWindowTextW(hwnd, title, 128);
         std::wstring desc = std::wstring(L"窗口「") + title + L"」";
-        return StartWithItem(item, device, includeCursor, std::move(onFrame), desc.c_str(), err);
+        // 窗口来源同样记录一份矩形（用 DWM 可见边界，回退 GetWindowRect）：
+        // 框选遮罩据此把冻结帧摆到窗口在屏幕上的实际位置，避免被拉伸铺满主显示器
+        RECT srcRect{};
+        bool haveRect = GetWindowRect(hwnd, &srcRect) != FALSE;
+        {
+            RECT ext{};
+            if (SUCCEEDED(DwmGetWindowAttribute(hwnd, DWMWA_EXTENDED_FRAME_BOUNDS,
+                                               &ext, sizeof(ext))))
+            {
+                srcRect = ext;
+                haveRect = true;
+            }
+        }
+        return StartWithItem(item, device, includeCursor, std::move(onFrame), desc.c_str(), err,
+                             haveRect ? &srcRect : nullptr);
     }
     catch (hresult_error const& e)
     {
@@ -94,7 +117,8 @@ bool ScreenCapture::StartForWindow(HWND hwnd, ID3D11Device* device, bool include
 
 bool ScreenCapture::StartWithItem(const GraphicsCaptureItem& item, ID3D11Device* device,
                                   bool includeCursor, FrameFn onFrame,
-                                  const wchar_t* srcDesc, std::wstring& err)
+                                  const wchar_t* srcDesc, std::wstring& err,
+                                  const RECT* srcRect)
 {
     Stop();   // 与之前的会话互斥，调用方无需先 Stop
     try
@@ -102,6 +126,9 @@ bool ScreenCapture::StartWithItem(const GraphicsCaptureItem& item, ID3D11Device*
         device_ = device;
         onFrame_ = std::move(onFrame);
         item_ = item;
+        hasSourceRect_ = (srcRect != nullptr);
+        if (srcRect)
+            sourceRect_ = *srcRect;
 
         // ID3D11Device -> IDirect3DDevice（WGC 需要）
         com_ptr<IDXGIDevice> dxgiDevice;
@@ -155,6 +182,9 @@ void ScreenCapture::Stop()
     if (session_) { try { session_.Close(); } catch (...) {} session_ = nullptr; }
     if (framePool_) { try { framePool_.Close(); } catch (...) {} framePool_ = nullptr; }
     item_ = nullptr;
+    // 来源矩形随之失效：下次 Start 会重新填。不清的话 Stop 之后仍能取到上一次的
+    // 矩形，截图/区域录制会按一个已经不存在的来源摆放冻结帧
+    hasSourceRect_ = false;
     std::lock_guard<std::mutex> lock(mutex_);
     latestTex_.Reset();
     latestW_ = latestH_ = 0;
@@ -219,6 +249,17 @@ BOOL CALLBACK WindowEnumProc(HWND hwnd, LPARAM lParam)
 {
     auto* ctx = (WinEnumCtx*)lParam;
     if (hwnd == ctx->exclude || !IsWindowVisible(hwnd) || IsIconic(hwnd))
+        return TRUE;
+    // 本进程自己的辅助窗口（贴图窗、识别结果窗等）：选进画面来源后
+    // CreateForWindow 要么失败、要么永远不出帧（它自己就在被拍），直接排除
+    DWORD pid = 0;
+    GetWindowThreadProcessId(hwnd, &pid);
+    if (pid == GetCurrentProcessId())
+        return TRUE;
+    // DWM cloaked：UWP 后台窗口、其他虚拟桌面的窗口，肉眼不可见也拍不到内容
+    BOOL cloaked = FALSE;
+    if (SUCCEEDED(DwmGetWindowAttribute(hwnd, DWMWA_CLOAKED, &cloaked, sizeof(cloaked))) &&
+        cloaked)
         return TRUE;
     RECT rc{};
     if (!GetWindowRect(hwnd, &rc) || rc.right - rc.left <= 0 || rc.bottom - rc.top <= 0)
@@ -310,8 +351,44 @@ void ScreenCapture::OnFrameArrived(const Direct3D11CaptureFramePool& sender,
         srcTex->GetDesc(&srcDesc);
         const UINT contentW = static_cast<UINT>(frame.ContentSize().Width);
         const UINT contentH = static_cast<UINT>(frame.ContentSize().Height);
-        if (contentW == 0 || contentH == 0 || contentW > srcDesc.Width || contentH > srcDesc.Height)
+        if (contentW == 0 || contentH == 0)
             return;
+        if (contentW > srcDesc.Width || contentH > srcDesc.Height)
+        {
+            // 内容区比帧池纹理还大：捕获目标变大了（窗口最大化、切到更高分辨率、
+            // 旋转屏幕），而帧池仍按创建时的尺寸分配。WGC 不会自动扩容，继续走
+            // 下去只会「每帧都被丢弃」——预览冻结、录制静默断流且不触发
+            // Recorder 的尺寸守卫（latestTex_ 保持旧尺寸），用户拿到一段卡死的视频。
+            // 这里按新尺寸重建帧池，让尺寸变化照常经由 latestTex_ 走到录制层。
+            LOG_WARN(L"捕获内容区(%ux%u)超过帧池纹理(%ux%u), 按新尺寸重建帧池",
+                     contentW, contentH, srcDesc.Width, srcDesc.Height);
+            try
+            {
+                if (!framePool_ || !device_)
+                    return;
+                com_ptr<IDXGIDevice> dxgiDevice;
+                com_ptr<::IInspectable> d3dInspectable;
+                check_hresult(device_->QueryInterface(guid_of<IDXGIDevice>(),
+                                                      dxgiDevice.put_void()));
+                check_hresult(CreateDirect3D11DeviceFromDXGIDevice(
+                    dxgiDevice.get(), d3dInspectable.put()));
+                auto d3dDeviceForWgc = d3dInspectable.as<IDirect3DDevice>();
+                framePool_.Recreate(d3dDeviceForWgc,
+                                    DirectXPixelFormat::B8G8R8A8UIntNormalized,
+                                    2, item_.Size());
+                LOG_INFO(L"帧池已重建: %ux%u", item_.Size().Width, item_.Size().Height);
+            }
+            catch (hresult_error const& e)
+            {
+                LOG_ERR(L"帧池重建失败(hr=0x%08lX), 本帧丢弃",
+                        (unsigned long)e.code().value);
+            }
+            catch (...)
+            {
+                LOG_ERR(L"帧池重建失败(未知错误), 本帧丢弃");
+            }
+            return;   // 本帧仍是旧尺寸内容，丢弃；重建后下一帧正常
+        }
         const UINT offsetX = (srcDesc.Width - contentW) / 2;
         const UINT offsetY = (srcDesc.Height - contentH) / 2;
 

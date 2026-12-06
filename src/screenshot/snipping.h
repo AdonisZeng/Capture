@@ -59,6 +59,10 @@ struct SnipSelection
 // 截图流程恒传 true，区域录制传 false。
 // annotStyle 为标注编辑器上次的样式（可为 nullptr，此时不持久化也不影响功能），
 // 标注过程中用户改动会回写到该对象。
+// srcRect 为 frame 在虚拟屏坐标系里的矩形（来源显示器或来源窗口的屏幕矩形，
+// 由调用方从 ScreenCapture::SourceRect() 取得；取不到传 nullptr）。
+//   多屏时冻结帧必须按它摆放：硬套主显示器矩形会让底图与选区整体错位，
+//   窗口来源更会被拉伸铺满主屏。为空时退回「按主显示器摆放」的旧行为。
 bool RunSnipping(HINSTANCE hinst, const ImageBGRA& frame, SnipSelection& out,
                  bool windowPick, bool actionBar = false,
-                 AnnotateStyle* annotStyle = nullptr);
+                 AnnotateStyle* annotStyle = nullptr, const RECT* srcRect = nullptr);

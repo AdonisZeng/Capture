@@ -32,6 +32,9 @@ public:
 
     // 更新提示文字与图标颜色（录制中显示红点）
     void Update(const std::wstring& tooltip, bool recording);
+    // 资源管理器重启后（TaskbarCreated 广播）重新加回托盘图标。
+    // 之前的图标已随旧任务栏一起失效，不重建就会凭空消失
+    bool ReAdd();
     // 暂停态（录制中有效）：菜单文案在 暂停/继续 之间切换
     void SetPaused(bool paused) { paused_ = paused; }
     // 气泡通知（title/msg 为 UTF-16 文本）

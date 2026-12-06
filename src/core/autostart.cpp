@@ -139,6 +139,12 @@ bool AutostartHasMinimizedFlag()
     return HasFlagToken(cmd, L"--minimized") || HasFlagToken(cmd, L"--tray");
 }
 
+bool AutostartValueExists()
+{
+    std::wstring cmd;
+    return ReadRunValue(cmd);
+}
+
 bool AutostartEnable()
 {
     HKEY key = nullptr;

@@ -157,9 +157,16 @@ void TrayIcon::Update(const std::wstring& tooltip, bool recording)
 {
     if (!hwnd_ || !added_)
         return;
-    tip_ = tooltip;
-    if (tip_.size() >= 128)
-        tip_ = tip_.substr(0, 127);
+    std::wstring tip = tooltip;
+    if (tip.size() >= 128)
+        tip = tip.substr(0, 127);
+
+    // 主循环每 500ms 调一次。文本与图标都没变时不必再发 NIM_MODIFY：
+    // 那是一次跨进程调用，空转一整天要发十几万次
+    const bool iconChanged = (recording != recording_);
+    if (!iconChanged && tip == tip_)
+        return;
+    tip_ = tip;
 
     NOTIFYICONDATAW nid = {};
     nid.cbSize = sizeof(nid);
@@ -170,11 +177,38 @@ void TrayIcon::Update(const std::wstring& tooltip, bool recording)
     wcsncpy_s(nid.szTip, tip_.c_str(), _TRUNCATE);
     Shell_NotifyIconW(NIM_MODIFY, &nid);
 
-    if (recording != recording_)
+    if (iconChanged)
     {
         recording_ = recording;
         LOG_INFO(L"托盘图标切换为%s", recording ? L"录制中" : L"空闲");
     }
+}
+
+bool TrayIcon::ReAdd()
+{
+    // 资源管理器崩溃/重启后会广播 TaskbarCreated，此时之前加的图标已全部失效
+    // （Shell_NotifyIcon 不会自动恢复）。必须重新 NIM_ADD，否则托盘图标凭空消失，
+    // 驻留后台的程序看起来像「不见了」
+    if (!hwnd_ || !icon_)
+        return false;
+    NOTIFYICONDATAW nid = {};
+    nid.cbSize = sizeof(nid);
+    nid.hWnd = hwnd_;
+    nid.uID = 1;
+    nid.uFlags = NIF_ICON | NIF_MESSAGE | NIF_TIP;
+    nid.uCallbackMessage = msgId_;
+    nid.hIcon = recording_ ? (iconRecording_ ? iconRecording_ : icon_) : icon_;
+    wcsncpy_s(nid.szTip, tip_.c_str(), _TRUNCATE);
+    if (!Shell_NotifyIconW(NIM_ADD, &nid))
+    {
+        LOG_WARN(L"托盘图标重建失败(0x%08lX)", GetLastError());
+        return false;
+    }
+    nid.uVersion = NOTIFYICON_VERSION_4;
+    Shell_NotifyIconW(NIM_SETVERSION, &nid);
+    added_ = true;
+    LOG_INFO(L"托盘图标已随资源管理器重启重建");
+    return true;
 }
 
 void TrayIcon::Notify(const std::wstring& title, const std::wstring& msg)
@@ -244,11 +278,27 @@ bool TrayIcon::OnMessage(WPARAM wParam, LPARAM lParam, TrayAction& action)
 
     // 菜单选择结果或主动投递的动作。
     // 上界必须跟着 TrayAction 的最后一个成员走（见 trayicon.h 里的说明）：
-    // 用区间判断而不是 switch，新增成员忘了改这里就会变成「点了没反应」
-    if (wParam >= (WPARAM)TrayAction::Show && wParam <= (WPARAM)TrayAction::CheckUpdate)
+    // 用区间判断而不是 switch，新增成员忘了改这里就会变成「点了没反应」。
+    // 注意只能用非零值判定：NOTIFYICON_VERSION_4 下鼠标事件回调的 wParam 是
+    // 图标相对屏幕的 x 坐标，也可能是 1..N 的小整数，会和 TrayAction 的值撞上，
+    // 故这里还要求 lParam 不是鼠标事件（鼠标事件的 LO（lParam）是 WM_* 事件码）
+    if (wParam > 0 &&
+        wParam >= (WPARAM)TrayAction::Show && wParam <= (WPARAM)TrayAction::CheckUpdate)
     {
-        action = (TrayAction)wParam;
-        return true;
+        const WORD evt = LOWORD(lParam);
+        const bool looksLikeMouseEvent =
+            evt == WM_MOUSEMOVE || evt == WM_LBUTTONDOWN || evt == WM_LBUTTONUP ||
+            evt == WM_LBUTTONDBLCLK || evt == WM_RBUTTONDOWN || evt == WM_RBUTTONUP ||
+            evt == WM_RBUTTONDBLCLK || evt == WM_MBUTTONDOWN || evt == WM_MBUTTONUP ||
+            evt == WM_MBUTTONDBLCLK || evt == WM_CONTEXTMENU || evt == NIN_SELECT ||
+            evt == NIN_KEYSELECT || evt == NIN_BALLOONSHOW || evt == NIN_BALLOONHIDE ||
+            evt == NIN_BALLOONTIMEOUT || evt == NIN_BALLOONUSERCLICK ||
+            evt == NIN_POPUPOPEN || evt == NIN_POPUPCLOSE;
+        if (!looksLikeMouseEvent)
+        {
+            action = (TrayAction)wParam;
+            return true;
+        }
     }
 
     // 鼠标事件（NOTIFYICON_VERSION_4：LOWORD(lParam) 为事件码，HIWORD 为图标 ID）

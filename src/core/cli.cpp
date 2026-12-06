@@ -40,6 +40,8 @@
 #include <wrl/client.h>
 #include <share.h>
 #include <cstdio>
+#include <cerrno>
+#include <climits>
 #include <cwchar>
 #include <cwctype>
 #include <cstdarg>
@@ -70,6 +72,8 @@ std::atomic<bool>      g_recording{ false };      // 写入开关（Init 完成�
 std::atomic<long long> g_baseTime{ 0 };           // 录制基准时刻（100ns，MF 时钟）
 std::atomic<long long> g_writtenFrames{ 0 };      // 已送编码器的视频帧数
 std::atomic<long long> g_audioOffset100ns{ 0 };   // 音画偏移（正数 = 音频延后）
+std::atomic<float>     g_sysGain{ 1.0f };         // 系统声音增益（音量百分比换算）
+std::atomic<float>     g_micGain{ 1.0f };         // 麦克风增益
 std::atomic<int>       g_route{ 0 };              // 0=无 1=系统声音直写 2=麦克风直写 3=混音
 
 ScreenCapture g_cap;
@@ -346,6 +350,32 @@ int ShotFormatFromExt(const std::wstring& ext)
 bool HasDirSuffix(const std::wstring& p)
 {
     return !p.empty() && (p.back() == L'\\' || p.back() == L'/');
+}
+
+// 严格整数解析：整串必须都是数字（可带正负号），不接受 "_wtoi" 那种
+// 「解析不了就返回 0」——`--duration abc` 会被当成 0，而 0 的语义是「一直录到
+// Ctrl+C」，脚本里一个笔误就会变成永不停止的录制
+bool ParseIntStrict(const std::wstring& s, int& out)
+{
+    if (s.empty())
+        return false;
+    size_t i = 0;
+    if (s[0] == L'+' || s[0] == L'-')
+        i = 1;
+    if (i >= s.size())
+        return false;
+    for (size_t k = i; k < s.size(); ++k)
+    {
+        if (s[k] < L'0' || s[k] > L'9')
+            return false;
+    }
+    errno = 0;
+    wchar_t* end = nullptr;
+    const long v = wcstol(s.c_str(), &end, 10);
+    if (errno != 0 || end == s.c_str() || *end != L'\0' || v > INT_MAX || v < INT_MIN)
+        return false;
+    out = (int)v;
+    return true;
 }
 
 std::wstring UniquePath(const std::wstring& dir, const std::wstring& pattern,
@@ -670,7 +700,11 @@ void OnSysAudio(const BYTE* data, UINT32 bytes, long long ts100ns)
     if (g_route.load() == 3)
         g_mixer.Push(0, data, bytes, ts100ns);
     else if (g_route.load() == 1)
+    {
+        // 单路直通不经过 AudioMixer，增益得在这里补（与 GUI 同源，见 ApplyPcmGain）
+        ApplyPcmGain(const_cast<BYTE*>(data), bytes, g_sysGain.load());
         WriteAudioTrack0(data, bytes, ts100ns);
+    }
 }
 
 void OnMicAudio(const BYTE* data, UINT32 bytes, long long ts100ns)
@@ -680,7 +714,10 @@ void OnMicAudio(const BYTE* data, UINT32 bytes, long long ts100ns)
     if (g_route.load() == 3)
         g_mixer.Push(1, data, bytes, ts);
     else if (g_route.load() == 2)
+    {
+        ApplyPcmGain(const_cast<BYTE*>(data), bytes, g_micGain.load());
         WriteAudioTrack0(data, bytes, ts);
+    }
 }
 
 void StopAudioAll()
@@ -977,6 +1014,9 @@ int RunRecord(const CliOptions& o, const Settings& cfg)
     // 增益沿用 settings.json（百分比 -> 线性系数），与 GUI 同源
     g_mixer.Configure((float)cfg.sysVolume / 100.0f, (float)cfg.micVolume / 100.0f);
     g_mixer.SetOutput(WriteAudioTrack0);
+    // 单路直通不经过混音器，增益要单独作用（否则只开一路时音量配置形同无效）
+    g_sysGain.store((float)cfg.sysVolume / 100.0f);
+    g_micGain.store((float)cfg.micVolume / 100.0f);
     g_audioOffset100ns.store((long long)cfg.audioOffsetMs * 10000LL);
 
     g_route.store(0);
@@ -1019,6 +1059,7 @@ int RunRecord(const CliOptions& o, const Settings& cfg)
 
     // ---- 主循环：消息泵 + 每 10ms 检查时长 / 中止 / 设备状态 ----
     bool aborted = false, broken = false, lost = false, capStopped = false;
+    bool audioBroken = false;
     for (;;)
     {
         PumpMessages();
@@ -1039,6 +1080,14 @@ int RunRecord(const CliOptions& o, const Settings& cfg)
         {
             broken = true;
             break;
+        }
+        // 音频采集线程因设备失效退出：音轨已断但仍会继续录制，必须在 stderr 说清楚
+        if ((sysOk && g_sysAudio.HasFailed()) || (micOk && g_micAudio.HasFailed()))
+        {
+            Note(L"警告: 音频采集中断（设备被拔出或被独占），后续音轨将是静音");
+            audioBroken = true;
+            sysOk = sysOk && !g_sysAudio.HasFailed();
+            micOk = micOk && !g_micAudio.HasFailed();
         }
         if (!g_cap.IsRunning())
         {
@@ -1076,6 +1125,10 @@ int RunRecord(const CliOptions& o, const Settings& cfg)
     }
 
     Out(t.path);   // stdout 只给结果路径
+
+    // 音频中途失效不算失败（视频与已录部分都完整），但要留在 stderr 供脚本判断
+    if (audioBroken)
+        Note(L"警告: 本次录音中途失去音频设备，音轨后半段为静音");
 
     if (lost)
     {
@@ -1221,23 +1274,54 @@ bool CliParse(int argc, wchar_t** argv, CliOptions& o)
         {
             std::wstring v;
             if (!takeValue(v)) return true;
-            o.durationSec = _wtoi(v.c_str());
+            if (!ParseIntStrict(v, o.durationSec))
+            {
+                g_parseError = L"--duration 需要整数秒（例如 --duration 30）";
+                return true;
+            }
         }
         else if (a == L"--fps")
         {
             std::wstring v;
             if (!takeValue(v)) return true;
-            o.fps = _wtoi(v.c_str());
+            if (!ParseIntStrict(v, o.fps))
+            {
+                g_parseError = L"--fps 需要整数（例如 --fps 60）";
+                return true;
+            }
         }
         else if (a == L"--region")
         {
             std::wstring v;
             if (!takeValue(v)) return true;
             int x = 0, y = 0, w = 0, h = 0;
-            if (swscanf_s(v.c_str(), L"%d,%d,%d,%d", &x, &y, &w, &h) != 4)
+            // 严格按 "a,b,c,d" 切四段再逐段解析：swscanf_s 的 %d 遇到 "10x20"
+            // 会只读到 10 就停下，剩下的段全取到 0，用户看不出是写错了
             {
-                g_parseError = L"--region 格式应为 x,y,w,h（例如 --region 0,0,1280,720）";
-                return true;
+                std::wstring parts[4];
+                int n = 0;
+                size_t start = 0;
+                for (;;)
+                {
+                    const size_t comma = v.find(L',', start);
+                    if (n >= 4)
+                    {
+                        n = -1;   // 多于四段
+                        break;
+                    }
+                    parts[n++] = (comma == std::wstring::npos)
+                                     ? v.substr(start)
+                                     : v.substr(start, comma - start);
+                    if (comma == std::wstring::npos)
+                        break;
+                    start = comma + 1;
+                }
+                if (n != 4 || !ParseIntStrict(parts[0], x) || !ParseIntStrict(parts[1], y) ||
+                    !ParseIntStrict(parts[2], w) || !ParseIntStrict(parts[3], h))
+                {
+                    g_parseError = L"--region 格式应为 x,y,w,h（例如 --region 0,0,1280,720）";
+                    return true;
+                }
             }
             o.region[0] = x;
             o.region[1] = y;

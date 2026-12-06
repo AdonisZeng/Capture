@@ -344,7 +344,15 @@ void DrawNumberOp(Gdiplus::Graphics& g, const Op& op, POINT at)
     Gdiplus::FontFamily* family = familyYaHei.IsAvailable()
                                       ? &familyYaHei : &familyArial;
     Gdiplus::Font font(family, r * 1.15f, Gdiplus::FontStyleBold, Gdiplus::UnitPixel);
-    Gdiplus::SolidBrush white(Gdiplus::Color(255, 255, 255, 255));
+    // 数字颜色按徽章底色亮度取反：选「白」时白字压白底完全看不见。
+    // 注意 op.color 存的是 COLORREF（如 0x00FFFFFF），不是调色板下标 ——
+    // 拿它去索引 kPalette 会取到另一档颜色（白 0xFFFFFF % 8 = 7 = 黑），
+    // 正好把「白底白字」的问题原样保留下来
+    const double lum = 0.299 * GetRValue(op.color) + 0.587 * GetGValue(op.color) +
+                       0.114 * GetBValue(op.color);
+    const BYTE textLum = (lum > 150.0) ? 0 : 255;
+    Gdiplus::SolidBrush numberBrush(
+        Gdiplus::Color(255, textLum, textLum, textLum));
     Gdiplus::StringFormat fmt;
     fmt.SetAlignment(Gdiplus::StringAlignmentCenter);
     fmt.SetLineAlignment(Gdiplus::StringAlignmentCenter);
@@ -352,7 +360,7 @@ void DrawNumberOp(Gdiplus::Graphics& g, const Op& op, POINT at)
     g.DrawString(num, -1, &font, Gdiplus::RectF((Gdiplus::REAL)at.x - r,
                                                 (Gdiplus::REAL)at.y - r,
                                                 r * 2, r * 2),
-                 &fmt, &white);
+                 &fmt, &numberBrush);
 }
 
 void DrawOp(Gdiplus::Graphics& g, const Op& op)
@@ -450,8 +458,10 @@ Op BuildOp(const Ctx& c)
 // 过滤误点：零位移的拖拽不产生图形；画笔允许单点（落一个圆点）
 bool OpHasExtent(const Op& op)
 {
+    // 画笔/高亮：单点也算有效（DrawOp 里对单点画圆点，预览层也先画了圆点）。
+    // 原先要求 >= 2，等于「看到圆点又消失了」，落不下点
     if (op.tool == AnnotatePen || op.tool == AnnotateHighlight)
-        return op.pts.size() >= 2;
+        return !op.pts.empty();
     if (op.pts.size() < 2)
         return false;
     return op.pts.front().x != op.pts.back().x || op.pts.front().y != op.pts.back().y;
@@ -503,14 +513,20 @@ RECT OpImageBounds(const Op& op, int extra)
         }
         else
         {
+            // 文字宽度按字宽估算（脏区宁大勿小）：ASCII 用 0.75 个字宽，
+            // 原来取 0.55 对大写/宽字符明显偏窄，提交后屏幕上尾部会被 still 截掉，
+            // 与输出图（取自 base，完整）不一致
             float adv = 0.0f;
             for (wchar_t ch : op.text)
-                adv += (ch < 0x2E80) ? 0.55f : 1.0f;
-            w = (int)(adv * r) + (int)r;   // 末字留一个字宽的余量
+                adv += (ch < 0x2E80) ? 0.75f : 1.05f;
+            w = (int)(adv * r) + (int)(r * 2.0f);   // 末字留两个字宽的余量
         }
+        // 序号徽章是以 a0 为圆心的实心圆，包围盒的 top 必须减半径，
+        // 否则提交后只把下半圆刷进 still，屏幕上看不到整枚徽章（输出却是完整的）
+        const int radius = (op.tool == AnnotateNumber) ? (int)r : 0;
         const int h = (int)(r * (op.tool == AnnotateNumber ? 2.0f : 1.6f)) + 4;
-        RECT rb{ a0.x - (op.tool == AnnotateNumber ? (int)r : 0), a0.y,
-                 a0.x + w, a0.y + h };
+        RECT rb{ a0.x - radius, a0.y - radius,
+                 a0.x + w, a0.y + radius + (h - radius) };
         const int pad0 = extra;
         rb.left -= pad0; rb.top -= pad0; rb.right += pad0; rb.bottom += pad0;
         return rb;
@@ -561,12 +577,26 @@ void Commit(Ctx& c, Op&& op)
     PushSnapshot(c, std::move(c.ops), &dirty);
 }
 
+// 只恢复历史位置，不新压快照（撤销/重做专用）。
+// 早前 Undo/Redo 直接调 PushSnapshot，那是错的：后者会
+//   1) snaps.resize(snapIdx + 1) 截断重做分支 —— 撤销一次就把后路删了；
+//   2) push_back(当前状态) 并把 snapIdx 指到尾部 —— 撤销后仍停在同一步。
+// 两者叠加的结果是「只能撤销最后一步、重做永远无效」（实测症状与 AGENTS.md
+// 记录的「Ctrl+Z 后只保留前一个图形」一致）
+void RestoreSnapshot(Ctx& c)
+{
+    c.ops = c.snaps[(size_t)c.snapIdx];
+    RebuildBase(c);
+    RebuildStill(c);
+    ComposeAll(c);
+}
+
 void Undo(Ctx& c)
 {
     if (c.snapIdx <= 0)
         return;
     --c.snapIdx;
-    PushSnapshot(c, c.snaps[c.snapIdx], nullptr);
+    RestoreSnapshot(c);
 }
 
 void Redo(Ctx& c)
@@ -574,7 +604,7 @@ void Redo(Ctx& c)
     if (c.snapIdx + 1 >= (int)c.snaps.size())
         return;
     ++c.snapIdx;
-    PushSnapshot(c, c.snaps[c.snapIdx], nullptr);
+    RestoreSnapshot(c);
 }
 
 void ClearAll(Ctx& c)
@@ -972,6 +1002,12 @@ void ComposeAll(Ctx& c)
     if (c.dragging)
         UpdatePreview(c);   // 从空脏区开始，等价于直接画预览
 
+    // 输入框不属于静态层：整屏重建后必须补画，否则打字时点撤销/换颜色/清空，
+    // 输入框会从屏幕上消失（内容还在、输入法仍关联），最长 500ms 后才靠
+    // 光标闪烁定时器重画，观感像「输入被吞了」
+    if (c.textInput)
+        DrawTextInput(c);
+
     DrawPanel(c);
     DrawHint(c);
 
@@ -1204,9 +1240,16 @@ void DrawTextInput(Ctx& c)
         return;
 
     const RECT box = TextBoxRect(c);
-    // 先把这块恢复成静态层内容，避免每次闪烁都叠加上一帧的框
-    BitBlt(c.hdcScreen, box.left, box.top, box.right - box.left, box.bottom - box.top,
-           c.hdcStill, box.left, box.top, SRCCOPY);
+    // 先把这块恢复成静态层内容，避免每次闪烁都叠加上一帧的框。
+    // 必须并上「上一次画的框」：输入变短时新框会收缩，旧框多出来的那一段
+    // 不恢复就会留下擦不掉的边框与字形残影，直到提交才消失
+    RECT restore = box;
+    if (c.textBoxScreen.right > c.textBoxScreen.left &&
+        c.textBoxScreen.bottom > c.textBoxScreen.top)
+        UnionRect(&restore, &restore, &c.textBoxScreen);
+    BitBlt(c.hdcScreen, restore.left, restore.top,
+           restore.right - restore.left, restore.bottom - restore.top,
+           c.hdcStill, restore.left, restore.top, SRCCOPY);
     c.textBoxScreen = box;
 
     HBRUSH fill = CreateSolidBrush(RGB(28, 32, 42));
@@ -1391,7 +1434,12 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
     case WM_TIMER:
         if (wp == kEscTimer)
         {
-            // 输入态下 Esc 归文字输入用（取消这段文字），不能在这里取消整次标注
+            // 输入态下 Esc 归文字输入用（取消这段文字），不能在这里取消整次标注。
+            // 注意时序：WM_KEYDOWN 的处理（StopTextInput → textInput=false）必然
+            // 先于本 tick 执行（WM_TIMER 是队列空时才合成的低优先级消息），
+            // 所以不能只看 textInput；否则用户按 Esc 丢文字时，50ms 后这里发现
+            // Esc 还按着就会把整次标注（连同已画好的所有图形）一起取消掉。
+            // escDown 必须在「输入态的 Esc 分支」里置位，即要求看到一次新的按下沿
             const bool down = (GetAsyncKeyState(VK_ESCAPE) & 0x8000) != 0;
             if (down && !c->escDown && !c->textInput)
                 Cancel(*c);
@@ -1420,7 +1468,15 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         if (c->textInput)
         {
             if (wp == VK_RETURN)  { CommitTextInput(*c); return 0; }
-            if (wp == VK_ESCAPE)  { StopTextInput(*c);   return 0; }
+            if (wp == VK_ESCAPE)
+            {
+                StopTextInput(*c);
+                // 把 escDown 置位：这次的 Esc 只用于丢弃文字。否则 50ms 后的
+                // 兜底 tick 会认为「Esc 仍按着且是一次新的按下」，进而 Cancel
+                // 整次标注，把已画的所有图形一起丢掉
+                c->escDown = true;
+                return 0;
+            }
             if (wp == VK_BACK)    { BackspaceText(*c); DrawTextInput(*c); return 0; }
             return 0;   // 其余按键交给 WM_CHAR / 输入法
         }
@@ -1582,12 +1638,34 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         return TRUE;
     }
 
+    // Alt+F4 / 系统关闭：必须走 Cancel 让模态循环退出。原先直接落到 DefWindowProc
+    // → DestroyWindow，而 c.done 仍为 false、定时器又随窗口消失，循环会永久卡在
+    // WaitMessage() 上——主窗口已 SW_HIDE，用户只能杀进程
+    case WM_CLOSE:
+        if (c)
+            Cancel(*c);
+        return 0;
+
     case WM_DESTROY:
         // 输入法必须在窗口销毁前解绑：否则上下文会挂在一个已销毁的窗口上
         if (c && c->textInput)
             StopTextInput(*c);
         else if (c)
             ImmAssociateContext(hwnd, nullptr);
+        // 兜底：任何路径把窗口销毁掉，都必须让模态循环看到「已结束」，
+        // 否则循环再也等不到消息。
+        // 注意：这里**不能**无条件置 canceled —— Finish() 自己也会 DestroyWindow，
+        // 那条路径是「用户点了完成」，置上 canceled 会让 RunAnnotator 的
+        // 「done && !canceled」判据失败，标注结果被整份丢弃（表现为画完标注后
+        // 画面回到未标注状态、输出依然是原图）。只有 Cancel 之外的外部销毁
+        // （如系统/任务管理器直接 DestroyWindow）才需要按取消处理，
+        // 这类情形由上面 WM_CLOSE 分支负责；此处仅兜住「循环必须退出」这一件事
+        if (c)
+        {
+            if (!c->done)
+                c->canceled = true;
+            c->done = true;
+        }
         // 不能 PostQuitMessage：这里只是模态子窗口，退出标志一旦留在主线程队列，
         // 主循环的下一次 GetMessage 会立刻返回 0，整个程序跟着退出
         return 0;

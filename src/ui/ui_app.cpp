@@ -279,6 +279,11 @@ void DrawUpdateCard(const UiContext& ctx, float cardW)
         if (SecondaryButton("up_ignore", "忽略此版本", ImVec2(120.0f, Control::Button)))
         {
             Update::SkipVersion();
+            // 立刻落盘：忽略状态只存 settings.json，而主入口只在正常退出时回写，
+            // 进程被强杀/崩溃就把这次忽略丢了（同一卡片里的自动检查开关是立即保存的，
+            // 两处行为不一致会让用户觉得「忽略」不生效）
+            cfg.updateSkipTag = Update::SkipTag();
+            SaveSettings(cfg);
             // 用户明确放弃本轮更新：解除武装，避免之后某次自动失败误弹
             g_updateFailedArmed = false;
             st.SetToast(L"已忽略该版本，可在 24 小时后或手动再次检查");
@@ -557,6 +562,9 @@ void DrawUpdatePopup(const UiContext& ctx)
     if (SecondaryButton("upd_ignore", "忽略此版本", ImVec2(kBW, kBH)))
     {
         Update::SkipVersion();
+        // 立即落盘，与设置页「忽略此版本」保持一致（详解见该处注释）
+        ctx.cfg->updateSkipTag = Update::SkipTag();
+        SaveSettings(*ctx.cfg);
         g_updateFailedArmed = false;
         ImGui::CloseCurrentPopup();
     }

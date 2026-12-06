@@ -304,38 +304,23 @@ bool Recorder::ScaleToOutput(ID3D11DeviceContext* imm, ID3D11Texture2D* src)
     return true;
 }
 
+// 探测指定输出 subtype 是否有可用编码器（定义在下方，ProbeHardwareEncoderName 先用）
+static bool HasEncoderFor(const GUID& subtype, bool allowHardware,
+                          std::wstring* name, bool* hardware);
+
 std::wstring ProbeHardwareEncoderName()
-{
-    std::wstring name;
-    // MFTEnumEx 属于 MF，调用前必须保证 MF 已启动：本函数被 UI 线程（录屏页首次
-    // 绘制）调用，不保证 Recorder::Init 的 MFStartup 已跑过；且保存线程 StopLocked 里的
-    // MFShutdown 可能并发收尾。这里自配一对 MFStartup/MFShutdown（MF 计数配对，
-    // 期间 MF 不会被别人的 Shutdown 关掉），两头都堵上
+{    std::wstring name;
+    // 这里要报的是「H.264 硬件编码器」的名字（界面文案与 Recorder::Init 默认格式
+    // 一致）。不能不带输出类型过滤地枚举——机器上同时有 HEVC/AV1 硬编时，
+    // 排序后排第一的可能是别的格式，界面就会显示一个 H.264 实际没用到的编码器名。
+    // HasEncoderFor 与 ProbeCodecSupport 同源（先硬后软两轮），只取硬编名字
     HRESULT hrInit = MFStartup(MF_VERSION, MFSTARTUP_NOSOCKET);
     if (FAILED(hrInit))
         return name;
-
-    IMFActivate** acts = nullptr;
-    UINT32 count = 0;
-    // MFTEnumEx 共 6 参数（第 4 参为输出类型过滤）
-    if (SUCCEEDED(MFTEnumEx(MFT_CATEGORY_VIDEO_ENCODER,
-                            MFT_ENUM_FLAG_HARDWARE | MFT_ENUM_FLAG_SORTANDFILTER,
-                            nullptr, nullptr, &acts, &count)) && acts)
-    {
-        if (count > 0)
-        {
-            WCHAR* str = nullptr;
-            UINT32 len = 0;
-            if (SUCCEEDED(acts[0]->GetAllocatedString(MFT_FRIENDLY_NAME_Attribute, &str, &len)))
-            {
-                name = str;
-                CoTaskMemFree(str);
-            }
-            for (UINT32 i = 0; i < count; ++i)
-                acts[i]->Release();
-        }
-        CoTaskMemFree(acts);
-    }
+    bool hardware = false;
+    HasEncoderFor(MFVideoFormat_H264, /*allowHardware=*/true, &name, &hardware);
+    if (!hardware)
+        name.clear();   // 只有软编：不报名字（调用方按「无硬编」显示）
     MFShutdown();
     return name;
 }
@@ -1215,6 +1200,14 @@ void Recorder::ReleaseDeviceResources()
     vs_.Reset();
     ps_.Reset();
     sampler_.Reset();
+    // 设备丢失标志必须在这里清：恢复路径（RecoverFromDeviceLost）只调本函数、
+    // 不调 Init，而 deviceLost_ 原先仅由 Init 清零。漏清会让主循环下一轮
+    // 再次命中 IsDeviceLost()，陷入「弹窗 -> 重建设备链 -> 再弹窗」的死循环，
+    // 用户只能强杀进程（AGENTS.md 里「Init 会清标志」的假设在恢复路径上不成立）
+    deviceLost_ = false;
+    srcSizeBroken_ = false;
+    brokenW_ = 0;
+    brokenH_ = 0;
 }
 
 void Recorder::WriteAudio(const BYTE* data, UINT32 bytes, long long ts100ns, int track)

@@ -293,18 +293,52 @@ bool AudioCapture::Start(DataFn onData)
     if (FAILED(hr))
     {
         LOG_ERR(L"音频启动失败: IAudioClient::Start (hr=0x%08lX)", hr);
+        // 释放设备：Open 已把句柄挂到对象上，只有 Stop 会清。不在这里收手的话
+        // 该设备会被本进程一直持有到下一次录制开始（StopAudio / 下一次 Open）
+        capture_.Reset();
+        client_.Reset();
         return false;
     }
 
     onData_ = std::move(onData);
     stopFlag_ = false;
-    thread_ = std::thread([this]() { ThreadProc(); });
+    // 线程构造可能抛 std::system_error（资源耗尽）。此时 client 已 Start、线程没起，
+    // 必须把设备收干净再返回 false，否则「音频客户端在跑但没人取数」
+    try
+    {
+        thread_ = std::thread([this]() { ThreadProc(); });
+    }
+    catch (...)
+    {
+        LOG_ERR(L"音频采集线程创建失败(资源耗尽)");
+        client_->Stop();
+        capture_.Reset();
+        client_.Reset();
+        onData_ = nullptr;
+        return false;
+    }
+    failed_ = false;
     running_ = true;
     LOG_INFO(L"音频采集已启动: 输出 48kHz/双声道/16bit, 源帧=%u 字节", frameBytes_);
     return true;
 }
 
 // ---- 格式转换：统一把任意源格式整理成 48kHz/双声道/16bit 交错块 ----
+
+void ApplyPcmGain(BYTE* data, UINT32 bytes, float gain)
+{
+    if (!data || bytes < 2 || gain == 1.0f)
+        return;
+    if (gain < 0.0f)
+        gain = 0.0f;
+    const UINT32 n = bytes / 2;
+    INT16* s = (INT16*)data;
+    for (UINT32 i = 0; i < n; ++i)
+    {
+        const int v = (int)lrintf((float)s[i] * gain);
+        s[i] = (INT16)(v > 32767 ? 32767 : (v < -32768 ? -32768 : v));
+    }
+}
 
 static void FloatToInt16(const float* src, INT16* dst, UINT32 samples)
 {
@@ -374,7 +408,11 @@ void AudioCapture::ThreadProc()
             UINT64 qpcPos = 0;
             if (FAILED(capture_->GetBuffer(&data, &frames, &flags, &qpcPos, nullptr)))
             {
+                // 设备失效（拔出 / 驱动重置 / 被独占）时 GetBuffer 的错误不可恢复，
+                // 必须停线程。但停止录制还在继续，故要置失败标志让主循环能提示用户，
+                // 否则表现为「录到一半声音没了」而界面一切正常
                 LOG_ERR(L"音频 GetBuffer 失败, 采集线程退出");
+                failed_ = true;
                 return;
             }
 

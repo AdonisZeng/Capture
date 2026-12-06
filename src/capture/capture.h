@@ -54,6 +54,17 @@ public:
     void SetCursorCapture(bool enable);
 
     bool IsRunning() const { return running_; }
+    // 最近一次启动的捕获源在虚拟屏坐标系里的矩形（显示器 = 监视器矩形；
+    // 窗口 = 窗口可见矩形）。框选遮罩按它摆放冻结帧：多屏时主显示器未必是
+    // 帧的来源，硬套主显示器矩形会让底图与选区整体错位。
+    // 取不到时返回 false
+    bool SourceRect(RECT& out) const
+    {
+        if (!hasSourceRect_)
+            return false;
+        out = sourceRect_;
+        return true;
+    }
     // 取最新帧快照（锁内拷贝 ComPtr，线程安全）
     void GetLatestFrame(Microsoft::WRL::ComPtr<ID3D11Texture2D>& outTex,
                         UINT& outW, UINT& outH);
@@ -71,9 +82,12 @@ private:
     // 会话配置：StartForMonitor/StartForWindow 统一汇总到 StartWithItem
     bool StartWithItem(const winrt::Windows::Graphics::Capture::GraphicsCaptureItem& item,
                        ID3D11Device* device, bool includeCursor, FrameFn onFrame,
-                       const wchar_t* srcDesc, std::wstring& err);
+                       const wchar_t* srcDesc, std::wstring& err,
+                       const RECT* srcRect = nullptr);
 
     ID3D11Device* device_ = nullptr;          // 外部持有，不 AddRef
+    RECT sourceRect_{};
+    bool hasSourceRect_ = false;              // sourceRect_ 是否有效（见 SourceRect）
     winrt::Windows::Graphics::Capture::GraphicsCaptureItem item_{ nullptr };
     winrt::Windows::Graphics::Capture::Direct3D11CaptureFramePool framePool_{ nullptr };
     winrt::Windows::Graphics::Capture::Direct3D11CaptureFramePool::FrameArrived_revoker frameRevoker_;

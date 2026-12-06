@@ -351,8 +351,19 @@ void DrawOp(Gdiplus::Graphics& gfx, const Stroke& s)
 
     if (s.tool == LiveAnnotTool::Pen)
     {
-        // 单击（只有一个点）也要看得见：落一个圆点
-        if (s.pts.size() == 1)
+        // 单击（只有一个点）也要看得见：落一个圆点。
+        // 松手时会把同一点再追加一次，故「所有点重合」也按单点处理——
+        // 否则退化成零长度线段，GDI+ 不保证出图，落点会在松手后消失
+        bool allSame = true;
+        for (size_t i = 1; i < s.pts.size(); ++i)
+        {
+            if (s.pts[i].x != s.pts[0].x || s.pts[i].y != s.pts[0].y)
+            {
+                allSame = false;
+                break;
+            }
+        }
+        if (s.pts.size() == 1 || allSame)
         {
             const Gdiplus::REAL r = s.width * 0.5f;
             Gdiplus::SolidBrush br(col);
@@ -1036,6 +1047,17 @@ void ExtendStroke(const POINT& pt)
 {
     if (!g.drawing || g.curStroke.pts.empty())
         return;
+    // 脏区必须覆盖「整条笔画」：Compose 只按脏区从 content 层（未提交笔迹）重合成，
+    // 上一帧画出的预览线段只有落在脏区里才会被恢复成干净底图。只标新线段会在
+    // 屏幕上留下整条拖尾（试过，长笔画尤其明显）。
+    // 代价是长笔画时脏区趋近全屏，故这里还做一次抽稀：相邻采样点距离小于
+    // 半个线宽时直接丢弃——既减少点数（重画成本 O(n)），也让脏区增长更慢
+    const POINT prev = g.curStroke.pts.back();
+    const float minStep = g.curStroke.width * 0.5f;
+    const int dx = pt.x - prev.x, dy = pt.y - prev.y;
+    if ((float)(dx * dx + dy * dy) < minStep * minStep)
+        return;
+
     const RECT before = StrokeBounds(g.curStroke);
     g.curStroke.pts.push_back(pt);
     MarkDirty(UnionOf(before, StrokeBounds(g.curStroke)));
@@ -1049,15 +1071,36 @@ void CommitStroke()
     if (g.curStroke.pts.empty())
         return;
 
+    // 笔画数上限：超过后丢最旧一笔并整层重建。长时间连续标注（会议演示）下
+    // strokes 会无限增长，RebuildContent 的成本随笔画数线性上升，最终卡顿；
+    // 内存也会一直涨。上限取得足够大，正常一场讲解远远到不了
+    constexpr size_t kMaxStrokes = 256;
+    bool dropped = false;
+    while (g.strokes.size() >= kMaxStrokes)
+    {
+        g.strokes.erase(g.strokes.begin());
+        dropped = true;
+    }
+
     const RECT bounds = StrokeBounds(g.curStroke);
     g.strokes.push_back(g.curStroke);
 
     // 提交后画进笔画层；显示层随后按脏区从笔画层重合成，预览与正式笔迹完全一致
     if (g.gdipReady && g.contentBits)
     {
-        GpCanvas canvas(g.bufW, g.bufH, g.contentBits, g.bufW * 4);
-        SetupGraphics(canvas.gfx);
-        DrawOp(canvas.gfx, g.strokes.back());
+        if (dropped)
+        {
+            // 有笔画被丢弃：整层重画（只会在极长标注时发生）。
+            // RebuildContent 已经把这根新笔画一起画进去了，不能再单独画一次 ——
+            // 半透明的高亮笔叠加两次会明显变深，与预览不一致
+            RebuildContent();
+        }
+        else
+        {
+            GpCanvas canvas(g.bufW, g.bufH, g.contentBits, g.bufW * 4);
+            SetupGraphics(canvas.gfx);
+            DrawOp(canvas.gfx, g.strokes.back());
+        }
     }
     MarkDirty(bounds);
     g.curStroke = Stroke{};
@@ -1272,7 +1315,11 @@ LRESULT CALLBACK LiveAnnotProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam
         return 0;
 
     case WM_CAPTURECHANGED:
-        if ((HWND)lParam != hwnd)
+        // 只有「确实有东西要收尾」才整屏重合成。本窗口在一次落笔/点按钮结束后
+        // 会自己 ReleaseCapture，系统随即同步派发本消息且 lParam == NULL，
+        // 若不判状态，每次松手都会做一遍全屏 memcpy + GDI+ 重合成 + 全量上传
+        //（4K 多屏下一次数十毫秒），与「只推脏矩形」的设计直接相悖
+        if ((HWND)lParam != hwnd && (g.drawing || g.pressed != kHitNone))
         {
             g.drawing   = false;
             g.pressed   = kHitNone;

@@ -170,6 +170,18 @@ RECT PrimaryMonitorRect()
     return rc;
 }
 
+// 指定屏幕坐标所在显示器的整屏矩形（拖到副屏后按它夹取）。
+// 取不到时退回主显示器矩形
+RECT MonitorRectFor(int x, int y)
+{
+    const POINT pt{ x, y };
+    HMONITOR mon = MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST);
+    MONITORINFO mi{ sizeof(mi) };
+    if (mon && GetMonitorInfoW(mon, &mi))
+        return mi.rcMonitor;
+    return PrimaryMonitorRect();
+}
+
 void SizeForDpi(int dpi, int& w, int& h)
 {
     w = MulDiv(kBarWidth96, dpi, 96);
@@ -604,17 +616,23 @@ void PositionWindow()
         x = g.customPos.x;
         y = g.customPos.y;
 
-        // 兜底：分辨率变化等原因把条挤到屏幕外时，至少留一角可见，免得再也拖不回来
+        // 兜底：分辨率变化等原因把条挤到屏幕外时，至少留一角可见，免得再也拖不回来。
+        // 必须按「条所在的那块显示器」夹取，不能用主显示器矩形——多屏下把条拖到
+        // 副屏后，按主屏夹取会把它拉回主屏边缘（左侧/上方副屏时几乎完全不可见，
+        // 用户会以为功能没生效）
+        const RECT area = MonitorRectFor(x + g.winW / 2, y + g.winH / 2);
         const int keepX = Scale(40);
         const int keepY = Scale(20);
-        if (x + g.winW < mon.left + keepX)
-            x = mon.left + keepX - g.winW;
-        if (x > mon.right - keepX)
-            x = mon.right - keepX;
-        if (y + g.winH < mon.top + keepY)
-            y = mon.top + keepY - g.winH;
-        if (y > mon.bottom - keepY)
-            y = mon.bottom - keepY;
+        if (x + g.winW < area.left + keepX)
+            x = area.left + keepX - g.winW;
+        if (x > area.right - keepX)
+            x = area.right - keepX;
+        if (y + g.winH < area.top + keepY)
+            y = area.top + keepY - g.winH;
+        if (y > area.bottom - keepY)
+            y = area.bottom - keepY;
+        g.customPos.x = x;
+        g.customPos.y = y;
     }
     else
     {
@@ -784,7 +802,17 @@ LRESULT CALLBACK OverlayProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam)
                 g.moved = true;
             if (g.moved)
             {
-                SetWindowPos(hwnd, nullptr, g.dragWinOrigin.x + dx, g.dragWinOrigin.y + dy,
+                // 夹到光标所在显示器内：允许整条拖出屏幕的话，松手后 customPos
+                // 落在屏外，而后续每帧 OverlayBarShow 因 g.visible 为真不再走
+                // PositionWindow，本次录制内就再也拖不回来了
+                const RECT area = MonitorRectFor(cur.x, cur.y);
+                int nx = g.dragWinOrigin.x + dx;
+                int ny = g.dragWinOrigin.y + dy;
+                if (nx + g.winW > area.right)  nx = area.right - g.winW;
+                if (ny + g.winH > area.bottom) ny = area.bottom - g.winH;
+                if (nx < area.left) nx = area.left;
+                if (ny < area.top)  ny = area.top;
+                SetWindowPos(hwnd, nullptr, nx, ny,
                              0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
             }
             return 0;

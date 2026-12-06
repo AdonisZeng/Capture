@@ -842,7 +842,7 @@ void DrawRecordPage(const UiContext& ctx)
     if (busy)
         ImGui::EndDisabled();
 
-    // 最近录制：放在 EndDisabled 之外，录制/保存中也能点开上一次的���件
+    // 最近录制：放在 EndDisabled 之外，录制/保存中也能点开上一次的文件
     if (!st.recentRecs.empty())
     {
         SectionDivider();

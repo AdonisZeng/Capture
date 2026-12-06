@@ -244,8 +244,13 @@ LONG WINAPI CrashFilter(EXCEPTION_POINTERS* info)
     if (haveDir)
         WriteCrashText(txtPath, dmpName, dumpOk, info);
 
-    // 进程就此终止，不返回给系统继续执行（返回也只会再崩一次）
-    ExitProcess(code ? code : 1);
+    // 进程就此终止，不返回给系统继续执行（返回也只会再崩一次）。
+    // 用 TerminateProcess 而不是 ExitProcess：后者会跑 CRT atexit 与 DLL 析构，
+    // 崩溃时刻这些路径极可能在等一个已被破坏的锁，进程会挂在任务管理器里不消失
+    // （转储与 txt 此时都已写完，没有数据会丢）
+    TerminateProcess(GetCurrentProcess(), code ? code : 1);
+    // TerminateProcess 正常情况下不会返回；显式 return 满足编译器的返回值检查
+    return EXCEPTION_EXECUTE_HANDLER;
 }
 
 // ---------------------------------------------------------------------------
@@ -403,4 +408,42 @@ void CleanupCrashDumps(int keep)
 
     LOG_INFO(L"崩溃转储清理: 删除 %u/%zu 份旧转储, 保留最近 %d 份",
              removed, removeCount, keep);
+
+    // 孤立说明文件：MiniDumpWriteDump 失败时只留下 crash_*.txt（同名 dmp 已被删），
+    // 它们扫不到 dmp 条目、也不会被提示，不清就会在 log 目录里无限累积。
+    // 这里按同样的时间戳规则单独轮转一遍
+    {
+        WIN32_FIND_DATAW fd{};
+        const std::wstring pattern = dir + L"\\crash_*.txt";
+        HANDLE find = FindFirstFileW(pattern.c_str(), &fd);
+        if (find != INVALID_HANDLE_VALUE)
+        {
+            std::vector<std::wstring> orphans;
+            do
+            {
+                if ((fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0)
+                    continue;
+                const std::wstring name(fd.cFileName);
+                // 只认严格的 crash_yyyyMMdd_HHmmss.txt（与 ParseCrashName 同源规则）
+                if (name.size() != 6 + 15 + 4)
+                    continue;
+                std::wstring stamp;
+                std::wstring asDmp = name;
+                asDmp.replace(asDmp.size() - 4, 4, L".dmp");
+                if (!ParseCrashName(asDmp.c_str(), stamp))
+                    continue;
+                orphans.push_back(name);
+            } while (FindNextFileW(find, &fd));
+            FindClose(find);
+
+            if (static_cast<int>(orphans.size()) > keep)
+            {
+                std::sort(orphans.begin(), orphans.end());   // 字典序即时间序
+                const size_t drop = orphans.size() - static_cast<size_t>(keep);
+                for (size_t i = 0; i < drop; ++i)
+                    DeleteFileW((dir + L"\\" + orphans[i]).c_str());
+                LOG_INFO(L"崩溃说明文件清理: 删除 %zu 份孤立 txt", drop);
+            }
+        }
+    }
 }

@@ -134,6 +134,18 @@ bool CopyTextToClipboard(const std::wstring& text)
 LRESULT CALLBACK EditKeyProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam,
                              UINT_PTR, DWORD_PTR)
 {
+    // 只读文本框永不输入文字：吞掉 IME 消息（与其它置顶窗口同策略）
+    switch (msg)
+    {
+    case WM_IME_SETCONTEXT:
+    case WM_IME_NOTIFY:
+    case WM_IME_STARTCOMPOSITION:
+    case WM_IME_COMPOSITION:
+    case WM_IME_ENDCOMPOSITION:
+        return 0;
+    default:
+        break;
+    }
     if (msg == WM_KEYDOWN && wParam == VK_ESCAPE)
     {
         // 不能在子控件的子类过程里同步销毁父窗口：本消息仍在该子控件的
@@ -360,6 +372,11 @@ void ShowOcrResultWindow(HWND owner, const std::wstring& text, bool busy, bool c
 
     RebuildFont();
     SetWindowSubclass(g_edit, EditKeyProc, 1, 0);
+    // 本窗只读、不需输入：解绑 IMM（与框选遮罩/标注/贴图/悬浮条同一策略）。
+    // 缺这一步会让第三方输入法在窗口取焦点时挂钩（AGENTS.md 记录的崩溃路径）
+    ImmAssociateContext(g_hwnd, nullptr);
+    if (g_edit)
+        ImmAssociateContext(g_edit, nullptr);
 
     RECT rc{};
     GetClientRect(g_hwnd, &rc);

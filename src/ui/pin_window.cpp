@@ -70,7 +70,8 @@ void WindowSizeOf(const PinState& st, int& w, int& h)
     h += kBorderPx * 2;
 }
 
-// 以窗口中心为基准调整缩放：缩放后窗口仍以原中心为中心
+// 以光标位置为基准调整缩放：缩放后光标下的图像内容保持不动。
+// 早前绕窗口中心缩放，放大 200%/400% 时光标下的内容会漂走，用户得重新找位置
 void ApplyZoom(HWND hwnd, PinState* st, int newPct)
 {
     if (newPct < kMinZoomPct) newPct = kMinZoomPct;
@@ -80,13 +81,30 @@ void ApplyZoom(HWND hwnd, PinState* st, int newPct)
 
     RECT wr{};
     GetWindowRect(hwnd, &wr);
-    const int cx = (wr.left + wr.right) / 2;
-    const int cy = (wr.top + wr.bottom) / 2;
+    const int oldW = wr.right - wr.left;
+    const int oldH = wr.bottom - wr.top;
+
+    // 光标在旧窗口内的相对比例；光标不在窗口内时退回中心缩放
+    double fx = 0.5, fy = 0.5;
+    POINT cur{};
+    const bool cursorInside = GetCursorPos(&cur) != FALSE &&
+                              cur.x >= wr.left && cur.x < wr.right &&
+                              cur.y >= wr.top && cur.y < wr.bottom &&
+                              oldW > 0 && oldH > 0;
+    if (cursorInside)
+    {
+        fx = (double)(cur.x - wr.left) / (double)oldW;
+        fy = (double)(cur.y - wr.top) / (double)oldH;
+    }
 
     st->zoomPct = newPct;
     int ww = 0, wh = 0;
     WindowSizeOf(*st, ww, wh);
-    SetWindowPos(hwnd, HWND_TOPMOST, cx - ww / 2, cy - wh / 2, ww, wh,
+    const int left = cursorInside ? (int)(cur.x - fx * ww)
+                                  : (wr.left + wr.right) / 2 - ww / 2;
+    const int top  = cursorInside ? (int)(cur.y - fy * wh)
+                                  : (wr.top + wr.bottom) / 2 - wh / 2;
+    SetWindowPos(hwnd, HWND_TOPMOST, left, top, ww, wh,
                  SWP_NOACTIVATE | SWP_SHOWWINDOW);
     InvalidateRect(hwnd, nullptr, FALSE);
 }
@@ -113,6 +131,17 @@ LRESULT CALLBACK PinProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
 
     case WM_NCLBUTTONDBLCLK:
         DestroyPin(hwnd);   // 双击关闭（不进入最大化）
+        return 0;
+
+    // 客户区被 HTCAPTION 接管后，右键/中键走的是非客户区消息（WM_NCRBUTTONUP…），
+    // 下面那对 WM_RBUTTONUP/WM_MBUTTONUP 永远收不到——右键关闭此前是死代码
+    case WM_NCRBUTTONDOWN:
+    case WM_NCMBUTTONDOWN:
+        return 0;
+
+    case WM_NCRBUTTONUP:
+    case WM_NCMBUTTONUP:
+        DestroyPin(hwnd);
         return 0;
 
     case WM_RBUTTONUP:
@@ -293,7 +322,11 @@ bool CreatePinWindow(HINSTANCE hinst, const ImageBGRA& img)
     ImmAssociateContext(hwnd, nullptr);
 
     g_pins.push_back(hwnd);
-    ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+    // 用 SW_SHOW 而非 SW_SHOWNOACTIVATE：WM_MOUSEWHEEL 只发给「有焦点」的窗口，
+    // 不激活的话鼠标滚轮会被别的窗口吃掉，贴图缩放要先把窗口点一下才生效。
+    // 此刻本进程刚完成截图、持有前台权限，不会抢走用户正在打字的焦点
+    ShowWindow(hwnd, SW_SHOW);
+    SetForegroundWindow(hwnd);
     UpdateWindow(hwnd);
     LOG_INFO(L"贴图: 已创建 %ux%u, 缩放 %d%%, 共 %d 张", img.w, img.h, st->zoomPct,
              (int)g_pins.size());

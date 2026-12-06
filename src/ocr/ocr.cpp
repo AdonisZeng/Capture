@@ -215,16 +215,37 @@ void RunOcr(std::shared_ptr<ImageBGRA> frame)
             SoftwareBitmap bitmap{ nullptr };
             CopyToSoftwareBitmap(*input, bitmap);
 
-            // 优先中文识别引擎；系统没装中文 OCR 时退回用户语言（至少能识别英文）
+            // 优先中文识别引擎；系统没装中文 OCR 时退回用户语言（至少能识别英文）。
+            // 注意退回后中文截图只会得到乱码/空结果，而 AGENTS.md 承诺的「安装指引」
+            // 原先只在「一个引擎都没有」时才出现（多数机器总有 en-US），故这里改成
+            // 明确记录并提示「中文引擎缺失」
             OcrEngine engine{ nullptr };
+            bool zhEngineFound = false;
             for (const wchar_t* tag : { L"zh-Hans", L"zh-Hant" })
             {
                 engine = OcrEngine::TryCreateFromLanguage(Language(tag));
                 if (engine)
+                {
+                    zhEngineFound = true;
                     break;
+                }
             }
+            std::wstring zhWarning;
             if (!engine)
+            {
                 engine = OcrEngine::TryCreateFromUserProfileLanguages();
+                if (engine)
+                {
+                    zhWarning =
+                        L"\n\n（未检测到中文识别引擎，中文结果可能不准确。"
+                        L"可在 Windows 设置 > 时间和语言 > 语言和区域中安装中文语言包的"
+                        L"「光学字符识别」可选功能。当前引擎语言：";
+                    zhWarning += AvailableLanguages();
+                    zhWarning += L"）";
+                    LOG_WARN(L"文字识别: 缺少中文引擎, 已退回用户语言；可用语言: %s",
+                             AvailableLanguages().c_str());
+                }
+            }
 
             if (!engine)
             {
@@ -240,6 +261,8 @@ void RunOcr(std::shared_ptr<ImageBGRA> frame)
             {
                 auto result = engine.RecognizeAsync(bitmap).get();
                 std::wstring text = result.Text().c_str();
+                if (!zhEngineFound)
+                    text += zhWarning;
                 Finish(true, std::move(text), L"");
             }
         }

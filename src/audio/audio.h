@@ -37,6 +37,12 @@ struct AudioDeviceInfo
 // 内部自行做 COM 初始化，可在任意线程调用；成功但列表为空表示系统没有该类设备
 bool EnumerateAudioDevices(bool capture, std::vector<AudioDeviceInfo>& out);
 
+// 就地给 int16 交错 PCM 乘一个增益（gain = 1.0 表示原音量），带饱和钳位。
+// 单路直通与双音轨两条路径都要用它：音量增益原先只在 AudioMixer 里生效，
+// 于是「只开一路」或「双音轨」时音量滑块完全没作用（录出来恒为原音量）。
+// 采集线程可原地改写自己的缓冲，故不额外分配内存
+void ApplyPcmGain(BYTE* data, UINT32 bytes, float gain);
+
 class AudioCapture
 {
 public:
@@ -54,6 +60,9 @@ public:
 
     bool IsOpen()    const { return client_ != nullptr; }
     bool IsRunning() const { return running_; }
+    // 采集线程是否因设备失效（被拔出 / 驱动重置 / 独占占用）而异常退出。
+    // 此时音轨已经断了但录制还在继续，主循环必须能看到并提示用户
+    bool HasFailed() const { return failed_.load(); }
     const std::wstring& DeviceId() const { return deviceId_; }
     // 最近一块的电平 0..100（超 150ms 无新数据视为静音回 0，供录屏页电平条用）
     int Level() const;
@@ -78,4 +87,5 @@ private:
     long long lastTs_ = 0;            // 上一块输出的时间戳（保证严格递增）
     std::atomic<int> peak_ { 0 };         // 最近真实包的峰值（0..32767，电平表用）
     std::atomic<ULONGLONG> peakTick_ { 0 };
+    std::atomic<bool> failed_ { false };  // 采集线程因设备失效而退出（见 HasFailed）
 };

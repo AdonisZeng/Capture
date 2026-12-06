@@ -365,6 +365,106 @@ Visual Studio 装在 **D 盘**，所以 `where msbuild` / `where cl` 一律找�
 
 ## 变更记录（只记功能级变更，小修不记）
 
+- 2026-12-06 全量审查修复批次（25 文件；Release|x64 全量 Rebuild 通过 +
+  截图/录制/CLI 三条链路实机冒烟）：
+  - **设备丢失恢复死循环（最高优先级）**：`Recorder::ReleaseDeviceResources` 原先
+    只清纹理/着色器，**没有清 `deviceLost_`**；而 `deviceLost_` 仅由 `Recorder::Init`
+    清零，恢复路径（`RecoverFromDeviceLost`）根本不调 `Init`。结果主循环下一轮
+    又命中 `IsDeviceLost()`，无限「弹窗→重建设备→弹窗」。
+    **约定**：凡「恢复路径不重新 Init」的资源标志，必须在 `ReleaseDeviceResources`
+    里一并清（现含 `deviceLost_` / `srcSizeBroken_` / `brokenW_/brokenH_`）。
+    AGENTS.md 旧文里「Init 会清标志」这句话只在「重新录制」时成立，别拿它当恢复路径的依据。
+  - **WGC 帧池不会随内容变大重建**：`OnFrameArrived` 里 `contentW > srcDesc.Width`
+    时静默 `return`。窗口最大化 / 切高分辨率 / 旋转屏幕后每帧都被丢，而
+    `latestTex_` 保持旧尺寸 → `Recorder` 的尺寸守卫永远不触发 → 用户拿到一段
+    「画面卡死」的视频且无任何提示。现按 `item_.Size()` `framePool_.Recreate`
+    （注意 `Recreate` 需要重新 `CreateDirect3D11DeviceFromDXGIDevice`，
+    且该文件的智能指针是 winrt 的 `com_ptr`，不是 WRL 的 `ComPtr`）。
+  - **框选底图必须按「真实捕获来源」摆放**：`RunSnipping` 原先无条件用
+    `MonitorFromPoint({0,0}, PRIMARY)` 的矩形铺冻结帧。捕获源可以是
+    `captureMonitorDevice` 指定的任意显示器（副屏在主屏左/上方时 `vx != mon.left`），
+    也可以是一个窗口（那时帧尺寸与主屏无关，会被拉伸铺满主屏）。
+    现 `ScreenCapture::SourceRect()` 记录来源矩形（显示器 `rcMonitor` /
+    窗口 `DWMWA_EXTENDED_FRAME_BOUNDS`），`RunSnipping` 新增 `srcRect` 参数按它摆放，
+    并把遮罩扩到「虚拟屏 ∪ 来源矩形」（窗口跨屏/负坐标时不至于框不到）。
+    **新增窗口类置顶窗口时，凡是「按坐标贴图」的地方都要问一句「这个坐标相对谁」**。
+  - **`c.full` 漏清**：确认态下在选区外拖出新选区（`pendingReselect` →
+    `dragging` 转换处）没清 `full`。上一次单击得到的是整屏，于是返回时仍按整屏
+    处理 —— 区域录制静默退化为整屏。`FinishSelection` 的 `tiny` 分支与
+    `ResizeSelection` 都会设 `full`，唯独这条路径漏了。
+  - **音量增益只在混音器里生效（功能缺陷）**：`sysVolume/micVolume` 原先仅在
+    `AudioMixer::Configure` 里被应用。单路直通（`SysDirect`/`MicDirect`）与
+    双音轨（`Dual`）两条路径根本不经过混音器，于是「只开一路」或「开双音轨」时
+    音量滑块完全没作用，录出来恒为原音量。现新增 `ApplyPcmGain`（audio.h，
+    int16 饱和钳位）在直通/双轨路径就地应用；混音路径仍交给混音器（不要重复乘）。
+    CLI 侧用 `g_sysGain/g_micGain` 原子量传同一份系数。
+  - **音频采集线程静默退出**：`GetBuffer` 失败（设备拔出 / 驱动重置 / 被独占）
+    原先直接 `return`，`running_` 仍为 true、UI 一切正常，用户事后才发现
+    「录到一半没声音」。现置 `failed_`，`AudioCapture::HasFailed()` 供主循环/CLI 轮询提示。
+    另补 `Start()` 的两处收尾：`client_->Start()` 失败时释放已挂上的设备句柄；
+    `std::thread` 构造失败（资源耗尽）时停 client 再返回 false（原先会抛异常穿出去）。
+  - **截图保存的「线程忙」被当成「创建失败」**：`BeginShotSave` 原先在上一张还在
+    写盘时 `return false`，调用方据此退回**同步**保存 —— 于是 UI 在那十几秒里
+    完全冻住，正是异步化要消灭的问题。现改为排队（`ShotSaveJob::pending*`），
+    由 `PollShotSave` 在上一张收尾后接手。
+    **`FinishShotSave(bool wait)` 的 `wait` 语义必须保住**：主循环每帧调的是
+    `wait=false`（只认 `done`，绝不 join），只有「受理新任务」才允许 `wait=true`。
+    本次修复过程中一度把 `done` 判据删掉，导致每帧都 join，等于把异步化改回同步。
+  - **模态窗口不得因外部销毁而卡死循环**：`WM_DESTROY` 里必须置 `done`。
+    Alt+F4 走 `WM_CLOSE → DestroyWindow`，原先 `c.done` 仍为 false 而定时器随之消失，
+    循环永久卡在 `WaitMessage()`（主窗口已 `SW_HIDE`，只能杀进程）。
+    标注窗口另加 `WM_CLOSE → Cancel`。
+  - **标注撤销/重做不能复用 `PushSnapshot`**：后者会 `resize(snapIdx+1)` 截断重做分支
+    再 `push_back` 当前状态，撤销后仍停在同一步 → 「只能退一步、重做永远无效」。
+    新增 `RestoreSnapshot`（只恢复 `ops` + 重建三层）。
+  - **输入态按 Esc 只应丢文字**：`WM_KEYDOWN` 的处理必然早于 50ms 兜底 tick，
+    故输入态 Esc 分支要顺手 `escDown = true`；否则 tick 看到「Esc 仍按着且是新按下」
+    就会 `Cancel` 整次标注。
+  - **`WM_CAPTURECHANGED` 要判状态**：本窗口自己在落笔结束/点按钮后会 `ReleaseCapture`，
+    系统同步派发该消息且 `lParam == NULL`。不判 `drawing/pressed` 就会每次松手都做
+    一遍全屏重合成 + 全量上传（4K 多屏数十毫秒）。
+  - **客户区被 `HTCAPTION` 接管的窗口收到的是 `WM_NCRBUTTONUP`**，不是
+    `WM_RBUTTONUP`；贴图的「右键关闭」此前因此是死代码。
+  - **自启动自愈不得覆盖用户的关闭动作**：原先只看 `cfg.autoStart`，注册表值被
+    用户/任务管理器删掉后下次启动又写回去。现用 `AutostartValueExists()` 区分
+    「值被删（尊重）」与「值还在但 exe 搬家（自愈重写）」，并把配置意愿同步关闭。
+  - **托盘**：补 `TaskbarCreated` 广播处理（资源管理器重启后图标不再凭空消失）；
+    `Update()` 在 tip/图标都没变时直接返回（原先每 500ms 一次跨进程 NIM_MODIFY）；
+    `OnMessage` 的主动投递判定排除鼠标事件（NOTIFYICON_VERSION_4 下 `wParam`
+    是图标 x 坐标，小整数会与 `TrayAction` 撞值）。
+  - **更新链路**：`Apply()` 拉起助手前按 `verifiedSha256` **再复验一次**（Ready 态
+    可停留任意久，临时目录文件可能被替换）；`--pid` 缺失/非法直接拒绝执行；
+    下载落盘改为 `fflush + _commit + fclose` 三步检查（`res.bytes` 统计的是 stdio
+    缓冲字节，磁盘满时会在 fclose 刷盘阶段丢尾）；「忽略此版本」立即落盘。
+  - **截图写盘**改「同目录临时文件 + `MoveFileEx` 替换」：`CREATE_ALWAYS` 会在
+    写失败时把用户原文件截成 0 字节。剪贴板 `OpenClipboard` 补短暂重试。
+  - **命令行**：`--duration/--fps/--region` 改严格整数解析。`_wtoi` 解析失败返回 0，
+    而 `--duration 0` 的语义是「一直录到 Ctrl+C」——脚本里一个笔误就是永不停止的录制。
+  - **实时标注**：停止录制时 `LiveAnnotHide()`（全屏置顶且拦截鼠标，不收起会挡住
+    主界面/弹窗，而热键在非录制态又会拒绝关闭）；热键改为「可见即可关」；
+    笔画数上限 256（超出丢最旧并重建）；画笔单点提交时按「所有点重合」画圆点
+    （否则零长度线段在 GDI+ 不保证出图，落点会消失）。
+  - **性能/健壮性**：悬浮条拖到副屏后按「条所在显示器」夹取（原先按主屏矩形夹，
+    会把它拉回主屏边缘）；拖动过程本身也夹取（原先可整条拖出屏外且本次录制内拖不回来）；
+    空闲预览不再显示开机时长作为计时，且预览态不看 `showOverlayBar`（文案已承诺）；
+    打码撤销缓冲与多屏虚拟屏底图加分配上限/异常兜底（此时主窗口已隐藏，闪退无提示）；
+    崩溃处理器改用 `TerminateProcess`（`ExitProcess` 会跑 atexit/DLL 析构，崩溃时刻可能等坏锁）；
+    孤立 `crash_*.txt` 纳入轮转；`bitrateMbps` 手改成 1~4 时按「自动」处理；
+    `shotDir` 不再被 `FillDefaults` 固化成 `saveDir`（否则「跟随录屏目录」变成一次性快照）。
+  - **`OpenRecorderSegment` 不得碰 `g_st`**：它会跑在分段切换的工作线程上，
+    而 `toast/errPopup` 都是非原子的 `std::string/std::wstring`。回退 H.264 的提示
+    改由 `g_rotateFellBack` 带回主线程，在 `PollSegmentRotation` 里发。
+  - **切分片途中停止要记账**：`StopRecordingPhase1` join 掉切换线程后，成功的新分片
+    原先不入 `g_segPaths`/`g_lastRecPath`（历史里消失、「打开文件位置」指向上一片），
+    失败的错误也被吞。现两条分支都在 join 后结算。
+    另外**切分片期间用户可能按了暂停**：此时 `pauseStartTs` 早于新 `baseTime`，
+    恢复时 `baseTime += (now - pauseStartTs)` 会多前移一段，新片开头若干秒的样本
+    全被当成负数丢弃 —— `PollSegmentRotation` 里要把 `pauseStartTs` 对齐到新 `baseTime`。
+  - **工作线程/队列相关的两条通用约定**（本次踩到，后续改这些地方先看）：
+    1) 主循环每帧调的轮询函数**不能阻塞**（`join`/`sleep`/锁都要先判「已完成」）；
+    2) 工作线程只能写「自己独占 + 原子」的字段，任何 `g_st.toast/errPopup/路径`
+       都必须带回主线程再写。
+
 - 2026-11-30 P2 批次：HEVC/AV1 + fMP4 / 麦克风增强 + 音画偏移 / 录制中实时标注 /
   命令行自动化 / 悬浮条可发现性（Release|x64 构建通过）：
   - **编码格式**（`recorder.cpp` 的 `ProbeCodecSupport`/`CodecOf`）：`MFTEnumEx` 按格式

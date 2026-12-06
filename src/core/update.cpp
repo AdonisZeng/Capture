@@ -13,6 +13,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <ctime>
+#include <io.h>        // _commit / _fileno：fclose 之前把 stdio 缓冲真正刷到磁盘
 #include <mutex>
 #include <string>
 #include <thread>
@@ -132,6 +133,10 @@ struct Shared
     long long    doneBytes = 0;
     long long    totalBytes = 0;
     std::wstring newFile;          // 已下载待安装的 exe 完整路径
+    // 下载时核对过的 SHA-256（十六进制，空 = 该发布没有校验附件）。
+    // Apply 前要按它复验一次：Ready 态可以停留任意久，期间临时目录里的文件
+    // 可能被同用户的其它进程改写，只在下载那一刻校验挡不住这一段
+    std::string  verifiedSha256;
     // SHA-256 校验附件（<产物名>.sha256）的名字与直链。不能塞进 Update::Info：
     // 那是 update.h 的公开结构，本次改动只允许动 update.cpp，
     // 故放在文件内的 Shared 里，随 g.info 一起在检查阶段填好
@@ -1284,7 +1289,14 @@ void DownloadWorker()
     // maxBytes 传产物上限而非 JSON 上限：HttpGet 对落盘分支同样按它收口
     const FetchResult res = HttpGet(info.assetUrl, "Accept: application/octet-stream",
                                     f, kMaxAssetBytes, info.assetSize);
-    fclose(f);
+    // fwrite 成功不代表落盘：最后几 KB 还留在 stdio 缓冲里，磁盘满时会在 fclose
+    // 刷盘阶段丢掉。必须显式 fflush + _commit 再 fclose，三者任一失败都按写盘失败
+    // 处理 —— 否则 res.bytes == assetSize 会通过，一个尾部残缺的 exe 被装上
+    bool flushOk = (fflush(f) == 0);
+    if (flushOk)
+        flushOk = (_commit(_fileno(f)) == 0);
+    const bool closeOk = (fclose(f) == 0);
+    const bool fileOk = flushOk && closeOk;
 
     if (res.cancelled)
     {
@@ -1295,6 +1307,13 @@ void DownloadWorker()
     {
         DeleteFileW(dest.c_str());
         SetDownloadError(res.err);
+        return;
+    }
+    if (!fileOk)
+    {
+        DeleteFileW(dest.c_str());
+        SetDownloadError("写入临时文件失败（可能是磁盘空间不足或目标目录不可写），"
+                         "请清理磁盘后重试");
         return;
     }
     if (info.assetSize > 0 && res.bytes != info.assetSize)
@@ -1311,6 +1330,7 @@ void DownloadWorker()
     // 附件是后来才加的可选产物：老版本发布没有它，此时只记 WARN 并继续，
     // 否则老用户会永久卡在「校验失败」上（向后兼容）。
     bool hashVerified = false;
+    std::string expectHexForStore;   // 校验通过时的期望值，供 Apply 前复验
     if (!hashUrl.empty())
     {
         std::string expectHex, why;
@@ -1336,6 +1356,7 @@ void DownloadWorker()
                 return;
             }
             hashVerified = true;
+            expectHexForStore = expectHex;
             LOG_INFO(L"更新包 SHA-256 校验通过: %s", W(actualHex).c_str());
         }
         else
@@ -1355,6 +1376,8 @@ void DownloadWorker()
     {
         std::lock_guard<std::mutex> lk(g.mtx);
         g.newFile = dest;
+        // 记下校验值供 Apply 前复验（未核对过就留空，Apply 时按「无附件」处理）
+        g.verifiedSha256 = hashVerified ? expectHexForStore : std::string();
         g.state = Update::State::Ready;
         g.failRetryDownload = false;
     }
@@ -1576,16 +1599,35 @@ bool Update::RetryDownload()
 bool Update::Apply()
 {
     std::wstring newFile;
+    std::string expectSha;
     {
         std::lock_guard<std::mutex> lk(g.mtx);
         if (g.state != State::Ready || g.newFile.empty())
             return false;
         newFile = g.newFile;
+        expectSha = g.verifiedSha256;
     }
     if (GetFileAttributesW(newFile.c_str()) == INVALID_FILE_ATTRIBUTES)
     {
         SetDownloadError("下载文件已丢失，请重新下载");
         return false;
+    }
+    // Ready 态可以停留任意久（用户点了「稍后」就不再管），临时目录里的文件
+    // 在这段时间完全可能被同用户的其它进程替换。下载那一刻校验过不代表现在还是
+    // 那个文件，故拉起助手前必须再算一次哈希
+    if (!expectSha.empty())
+    {
+        std::string calcErr;
+        const std::string actual = FileSha256Hex(newFile, calcErr);
+        if (actual.empty() || actual != expectSha)
+        {
+            SetDownloadError(actual.empty()
+                ? "更新包已损坏或无法读取（" + calcErr + "），请重新下载"
+                : "更新包在下载后被改动（SHA-256 不一致），已拒绝安装，请重新下载");
+            DeleteFileW(newFile.c_str());
+            return false;
+        }
+        LOG_INFO(L"安装前复验 SHA-256 通过");
     }
 
     const std::wstring self = SelfExePath();
@@ -1735,9 +1777,19 @@ bool Update::RunApplyHelper()
     LogInit();
     LOG_INFO(L"更新助手启动, 待安装 %s (旧进程 pid=%u)", newFile.c_str(), oldPid);
 
+    // 没有有效 pid 就不能换文件：旧实例可能仍在运行，把它的映像改名/覆盖会得到
+    // 新旧实例并存、新实例抢不到单实例互斥量秒退（AGENTS.md 记录的那类故障）。
+    // 宁可报错让用户重来，也不要在这种情况下动 exe
+    if (oldPid == 0)
+    {
+        ApplyFail(L"更新失败：缺少有效的旧进程 PID，已中止替换。\n"
+                  L"请在 Capture 中重新检查更新。");
+        LogShutdown();
+        return true;
+    }
+
     // 等旧进程彻底退出。进程句柄有信号 == 所有线程已终止、文件句柄已释放，
     // 此时才可以改名 / 覆盖它的 exe
-    if (oldPid != 0)
     {
         HANDLE hOld = OpenProcess(SYNCHRONIZE, FALSE, oldPid);
         if (hOld)
