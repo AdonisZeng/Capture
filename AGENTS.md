@@ -36,7 +36,9 @@ Windows 桌面录屏应用：捕获主显示器画面 + 可选的系统声音/�
 | `src/capture/capture.h/.cpp` | `ScreenCapture`：WGC 捕获封装（`StartForMonitor`/`StartForWindow` + 内部共用的 `StartWithItem`），工作线程回调输出最新帧 BGRA 纹理 + 100ns 时间戳；`EnumerateMonitors/FindMonitor/EnumerateWindows` 供画面来源选择器使用 |
 | `src/screenshot/screenshot.h/.cpp` | `GrabLatestFrame`（纹理→CPU BGRA）/ `CropImage`（按像素矩形裁剪）/ `SaveImage`（WIC，PNG·JPEG·BMP·TIFF·GIF）/ 格式表（`ShotFormatExt`·`ShotFormatLabel`·`StripImageExtension`）/ `CopyToClipboard`（CF_DIB） |
 | `src/screenshot/snipping.h/.cpp` | `RunSnipping`：全屏置顶分层窗口遮罩，冻结帧上拖拽框选；可选的窗口识别（悬停高亮 + 单击截窗口），Esc/右键取消 |
-| `src/screenshot/annotate.h/.cpp` | `RunAnnotator`：标注编辑器（GDI+ 绘制）。矩形/椭圆/直线/箭头/画笔/高亮笔，8 固定色 + 5 档线宽，操作列表 + 20 步撤销/重做/清空；输入裁剪后的 `ImageBGRA`，输出同尺寸标注图 |
+| `src/screenshot/annotate.h/.cpp` | `RunAnnotator`：标注编辑器（GDI+ 绘制）。矩形/椭圆/直线/箭头/画笔/高亮笔/文字/序号/选择，8 固定色 + 5 档线宽，**画完的图形可选中后移动/缩放/改色/删除，文字可双击重编辑**，操作列表 + 20 步撤销/重做/清空；输入裁剪后的 `ImageBGRA`，输出同尺寸标注图 |
+| `src/screenshot/longshot.h/.cpp` | `RunLongShot`：长截屏（滚动截图）引擎。自己开 WGC 会话逐屏滚动取帧、拼成长图；交互模式带进度小窗（完成 / 改为手动滚动 / 取消）；自动模式靠 `SendInput` 注入滚轮，自适应步长，滚不动或位移不可靠时切手动 |
+| `src/screenshot/longshot_stitch.h/.cpp` | 长截屏拼接核心（纯算法、无 Win32 依赖，可直接黑盒验证）：行签名位移检测 + 流式追加 + 固定行/列（页头页脚侧栏）三模式填充 |
 | `src/recorder/recorder.h/.cpp` | `Recorder`：MF SinkWriter 封装，码率/硬件加速/音频码率可配；视频走系统内存路径，GPU 回读为立即上下文拷贝 + 双暂存错帧阻塞 Map；`WriteVideoFrame`/`WriteAudio`/`Stop`（Finalize 可能阻塞数秒）/`ReleaseDeviceResources` |
 | `src/audio/audio.h/.cpp` | `AudioCapture`：WASAPI 采集封装（`AudioRole::System` 走 eRender+LOOPBACK，`AudioRole::Mic` 走 eCapture），`Open`/`Start`/`Stop` 三段式，设备 ID 可指定（空 = 默认），输出恒为 48kHz/双声道/16bit（float、单声道源自动转换）；`EnumerateAudioDevices` 供设备选择器使用 |
 | `src/audio/mixer.h/.cpp` | `AudioMixer`：系统声音 + 麦克风双路按时间戳对齐后相加（各路增益 + 硬限幅），窗口内缺失数据填静音；两路都开时才用，单路直接透传 |
@@ -362,8 +364,126 @@ Visual Studio 装在 **D 盘**，所以 `where msbuild` / `where cl` 一律找�
   保证 100% 查看时与编辑时观感一致。高亮笔固定 alpha=90 且宽度至少 14px。
 - 历史用**完整快照**（`snaps` 存 `vector<Op>`），撤销/重做/清空共用一套状态，
   上限 20 步；超出时丢最旧快照（图形仍在图上，只是不能再撤到那一步）。
+- **画完的图形必须能再调整**（`selOp` / `BeginSelDrag` / `CommitSelDrag`）：
+  - 选中态**不属于静态层**，画在 `hdcScreen` 上，`selDirty` 记录它上次占用的矩形。
+    任何走 `ComposeAll` / `ComposeChrome` 的重绘之后都必须补一次 `DrawSelection`，
+    否则悬停一下工具栏虚线框就没了（`ComposeChrome` 只重画面板区域，最容易漏）。
+  - 拖动已有图形时**不能每帧整图重建**：按下时把该图形从 base 摘掉（`RebuildBaseSkipping`）
+    并重刷一次 still，之后只走 `UpdatePreviewOp` + `RefreshSelection` 的脏区增量，
+    松手才写回 `ops` 并整屏重贴一次。顺序必须是「先重画选中框，再画图形预览」，
+    反过来会被选中框的"恢复旧区域"擦掉预览。
+  - `BeginSelDrag` 里要 `SetRectEmpty(&selDirty)`：整屏重贴已经把旧选中框抹掉了，
+    留着它会让 `RefreshSelection` 去"恢复"一块不该恢复的区域。
+  - 拖动结束要单独推一格历史（`snaps` + `snapIdx`），**不能调 `PushSnapshot`**
+    ——它会再整图重建一遍 base/still，白扔几十毫秒。同理 `ApplyStyleToSelection`
+    之后要按原下标恢复 `selOp`（`PushSnapshot` 在历史超限时会把它清掉）。
+  - 文字的实际排版尺寸存在 `Op::boxW/boxH`（`UpdateOpMetrics` 用 GDI+ `MeasureString` 量）。
+    选中框、命中测试、脏区都靠它贴合文字本身；按字数估算对中文/大写明显偏窄。
+  - **双击进编辑需要 `CS_DBLCLKS`**（窗口类已加），否则永远收不到 `WM_LBUTTONDBLCLK`。
+  - Esc 的语义统一为「有选中先取消选中，没有才取消整次标注」——
+    `WM_KEYDOWN` 与 50ms 兜底定时器两处都要这么判，只改一处会出现
+    「按 Esc 想取消选中却把整张图的标注全丢了」。
 
 ## 变更记录（只记功能级变更，小修不记）
+
+- 2026-12-14 长截屏（滚动截图）（Release|x64 全量 Rebuild 通过；
+  拼接核心黑盒 31 项 + CLI 端到端 + 可滚动窗口 4520 行逐像素比对全过）：
+  - **功能**：框选一个区域后自动逐屏滚动，把内容拼成一整张长图（网页、长聊天记录、
+    长文档）。三个入口：全局热键 `Ctrl+Shift+L`、框选操作栏的「长截屏」按钮、
+    截屏页的「长截屏」按钮；CLI 加 `--longshot`（与 `--shot`/`--record` 三选一）。
+    结果仍走原有截图管线（复制 / 保存 / 另存为 / 文字识别 / 分享 / 贴图）。
+  - **新模块**：`screenshot/longshot.h/.cpp`（引擎，含进度小窗与捕获会话）+
+    `screenshot/longshot_stitch.h/.cpp`（纯算法拼接核心，无 Win32 依赖，
+    可脱离 GUI 直接黑盒验证——这次正是靠它把位移检测的三个缺陷测出来的）。
+  - **用「显示器捕获 + 裁剪」而不是窗口捕获**：选区可以跨多个窗口，也可能只框住
+    窗口的一部分，窗口捕获拿不到选区外的像素。进度小窗放选区外 +
+    `SetWindowDisplayAffinity(WDA_EXCLUDEFROMCAPTURE)` 双保险，不会被拍进结果。
+  - **位移检测必须从比较的「两侧」都排除固定行**：页头/页脚/悬浮工具条在滚动时
+    像素不变。若只跳过 `prev[i] == cur[i]` 的 i 侧、不跳过 `cur[i+d]` 侧，
+    位移 d 把某个固定行挪进比较窗口时那几行会系统性失配。实测 240 行视口 +
+    底部 40 行固定页脚、真实位移 150 只能拿到 0.56 分，被判「不可靠」，
+    长截屏永远只出单屏。改为先把「同位置不变」的行整体标记为 `fixedRow`，
+    比较时两侧任一命中就跳过，得分立刻恢复到 1.0。
+  - **行签名而不是全图 SAD**：1440p 一帧 8MB，对每个候选位移做全图 SAD 是
+    O(W·H²)，跑不动。按行算 64 位 FNV 签名，再找「签名相等的最长连续行段」，
+    复杂度降到 O(H²) 次整数比较。
+  - **不能拿「帧序号多久没变」判画面静止**：WGC 在画面内容不变时也会持续送帧
+    （实测静态桌面下帧序号一直在涨），按序号判每次都要撞满超时——80 次滚动就是
+    80 × 1.2s ≈ 100 秒（实测正是 102 秒）。改为「连续两次抓到的像素完全一致」
+    才算静止：内容驱动，与送帧节奏无关。同一次任务从 **102 秒降到 3.3 秒**，
+    拼出的高度还从 1280 行涨到 4520 行（之前超时导致大量帧被当成「没动」）。
+  - **滚轮步长必须「从小往大」自适应，不能从估算值往下减**：一格滚轮的行数因应用
+    而异（文本控件 3 行、浏览器约 100 行、部分应用整屏），无法预知。
+    曾经按「3 行/格」估算初始步长，对浏览器会**高估 30 倍以上**（800px 视口算出
+    192 格，撞 `kMaxNotches=60`），必然滚过头，然后要减半 7 次才降到 1 格——
+    期间一直丢帧，实测直接失败（`--longshot` 对 100 行/格的可滚动窗口返回 exit=3）。
+    现形态：**从 1 格起步**，每次成功追加后用实测值反推
+    `每格行数 = 追加行数 / 本次格数`，再按 `目标位移 / 每格行数` 定下一轮格数。
+    文本控件 1→60 格、浏览器 1→8 格，都在两三轮内收敛。多花的只是开头一两次捕获，
+    换来的是「不猜应用类型」。
+  - **回滚必须逐格退到基准帧，且探针不能用 `Advance`**：发现滚过头后，
+    「只退 1 格」会让画面停在基准下方 N-1 格，下一轮必然再判不可靠（死循环）；
+    「按 N 格盲退」又可能退过头（滚动量非线性，应用会吸附/加速）。故逐格退、
+    每退一格抓帧比对，直到与基准帧逐像素全等（`LongShotStitcher::MatchesBase`）。
+    **`MatchesBase` 是只读的，不能拿 `Advance` 当探针**——`Advance` 会追加行并
+    改写基准帧，试探途中一次误判就把垃圾行写进结果、把基准带偏。
+    也**不要引入「重新对齐基准」的机制**：基准帧的底边必须与结果图底边重合，
+    强行把基准挪到别处会让后续拼接产生重复行或缺口。
+  - **「没滚动」和「滚到底」必须分开报**：一行都没拼上时，CLI 必须返回失败
+    （否则脚本拿到一张普通截图当成成功），GUI 要提示切手动。只有已经拼到内容
+    之后再滚不动才算「到底了，正常结束」。
+    **所有放弃分支都要按这个口径判**：`Unreliable` 分支里「反复取不到可靠位移」
+    曾经只 `stopLoop = true`，随后因 `addedH == 0` 设了 err 却仍 `return true`，
+    CLI 于是输出一张单屏图 + 退出码 0。凡「一行都没拼上」的收尾都必须 `return false`。
+  - **长图必须降采样才能建 SRV**：D3D11 纹理单边上限 16384，而长截屏很容易
+    超（800×30000）。新增 `MakeThumbnail`（盒式平均，双线性会把文字抹成灰雾）
+    降到 4096 以内再 `CreateMemorySRV`；`g_st.lastShot` 仍存原图供「再次复制」/
+    文字识别用。不降采样时界面上「上次截图」是一片空白，且没有任何报错。
+  - **静态区填充三模式**（`LongShotFill`，配置键 `longShotFill`）：边缘延展
+    （取上方同列像素，多行连续填充自然级联）/ 纯色（该列出现最多的颜色）/
+    留白。判定按行 + 按列双向做：固定行（页头页脚）与固定列（侧栏）都要填掉，
+    否则每滚一屏就会把页脚再抄一遍。
+  - **同一台显示器不允许两个 WGC 会话同时拍**：CLI 里先取首帧再 `Stop()`，
+    把屏幕让给引擎；GUI 侧进长截屏前也要先停预览会话。两个会话并存时后开的
+    那个拿不到帧，表现为「一直等首帧」。
+  - **配置新增两键**：`hotkeyLongShot`（默认 `Ctrl+Shift+L`）/ `longShotFill`
+    （0/1/2，越界按 `ClampInt` 语义回落默认 0）。`HotkeyManager` 的 `N` 从 5
+    改到 6，`kHotkeyCount`/`g_hkEdit`/`SetHotkeyText` 同步扩一档。
+    黑盒实测（链接真实 `settings.cpp`）：默认值、越界回落、空热键回填、
+    哨兵值往返（`Ctrl+Alt+F9`/`Win+Alt+L` + 填充 1/2）共 8 项全过。
+  - **`RunSnipping` 新增三个参数**：`device`（长截屏要重开捕获会话）、
+    `longShotFill`、`autoLongShot`（热键入口：选区一确认就直接进长截屏，
+    不必再点操作栏）。`SnipSelection` 新增 `screenPx`（选区在虚拟屏坐标系里的
+    矩形——`px` 只是相对帧的偏移，换算不出屏幕位置）与 `targetWnd`。
+  - **长截屏结果绝不能写回帧缓冲**：长图高度与选区不同，只能走 `edited` +
+    `annotated = true` 这条输出路径（与多屏跨屏选区同一套机制）。
+
+- 2026-12-14 截图提示清理 / 标注图形可再调整 / 默认快捷键改 Ctrl+Shift
+  （Release|x64 构建通过；标注三条链路 + 框选遮罩 + 配置迁移共 6 组实机冒烟全过）：
+  - **移除全部顶部提示条**：`snipping.cpp` 的 `kHintText` / `kHintTextLegacy` /
+    `kHintTextConfirm` / `kHintTextAdjust` / `kHintTextMosaic` / `kHintTextLocked`
+    六条文案与 `kHintTop` 一并删除，`Compose` 不再调 `DrawTextBox` 画提示；
+    `annotate.cpp` 的 `kHint` / `kHintPx` / `DrawHint` / `Ctx::hintRect` / `hFontSmall`
+    也全部删除，图片显示区顶部改为直接 `top = margin`。
+    **代价**：锁定态与打码模式失去了「怎么退出/怎么解锁」的文案，只剩手柄消失 +
+    操作栏按钮本身表达；键位说明转移到设置页热键表与 README。
+  - **标注图形可再调整**（新增 `AnnotateSelect` 工具 + `selOp` 选中模型）：
+    详见上文「画完的图形必须能再调整」。要点是选中态画在显示层、拖动走脏区增量、
+    `Op` 新增 `boxW/boxH`（GDI+ `MeasureString` 量的真实排版尺寸）替代按字数估算。
+    工具栏因此变成 9 工具 + 撤销/重做/清空/删除 + 取消/完成，`LayoutUI` 增加了
+    「一行放不下就换行」的分支（按钮最小宽 46、内边距 8，`kToolPad`）。
+  - **默认快捷键 `Ctrl+Alt+*` → `Ctrl+Shift+*`**：`Settings` 默认值与 `FillDefaults`
+    同步改；`hotkey.cpp` 的注册回退顺序改为 `Win+Shift` → `Ctrl+Shift` → `Alt+Shift`。
+    **配置迁移必须一次性**：新增 `hotkeyScheme`（成员默认 0 = 未迁移，当前 2），
+    `FillDefaults` 开头调 `MigrateHotkeys`。三个坑都实测过：
+    1) `hotkeyScheme` 的成员默认值**必须写 0**。写成 2 会让「旧配置里没有这个键」
+       被当成「已迁移过」，`Ctrl+Alt` 那套默认值永远搬不过来；
+    2) 迁移要在 `FillDefaults` 的补默认值**之前**跑，否则空字段先被填成新默认值，
+       迁移就再也看不出「这项原来是老默认值」；
+    3) 靠 `_wcsicmp` 逐项比对旧默认值，只搬「还停留在旧默认值」的项，
+       用户手工改过的组合必须保留。
+    黑盒实测（链接真实 `settings.cpp`）：老配置迁移、自定义 `Ctrl+Shift+X` 保留、
+    全新配置生成、已迁移后手动改回 `Ctrl+Alt+S` 不被再次覆盖，四项全过。
 
 - 2026-12-06 全量审查修复批次（25 文件；Release|x64 全量 Rebuild 通过 +
   截图/录制/CLI 三条链路实机冒烟）：
@@ -519,7 +639,9 @@ Visual Studio 装在 **D 盘**，所以 `where msbuild` / `where cl` 一律找�
     必须冻结——原先拖一下手柄，标注图形仍绑在旧选区上，用户看到的是「刚画好的图全没了」。
     实现：`SnipCtx::lockSelection`，`HitGrip`/`ResizeSelection`/方向键微调/选区外重开框选
     四个入口全部拒绝；`Compose` 不画手柄；标注完成与打码「保留」两处置位；
-    顶部提示换成 `kHintTextLocked` 并给出 `U` 键解锁出口（解锁即丢弃编辑，属用户显式选择）。
+    锁定态的 `U` 键解锁出口保留（解锁即丢弃编辑，属用户显式选择）。
+    **注意**：遮罩与标注编辑器顶部的操作提示条已于 2026-12-14 全部移除（见下方变更记录），
+    锁定态不再有文案提示，只能靠手柄消失 + 拖动无效来表达「已锁定」。
     **注意**：解锁只清标志，不还原像素（还原走 `DropAnnotation` 的既有路径）。
   - **分段录制**（main.cpp）：`g_segIndex/g_segPattern/g_segPaths/g_segStartTick`，
     到点（`segmentMin`）或 `IsSrcSizeBroken()` 时调 `BeginSegmentRotation`：工作线程先

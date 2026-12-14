@@ -24,6 +24,11 @@ bool GrabLatestFrame(ScreenCapture& cap, ImageBGRA& out);
 // 按像素矩形裁剪（left/top 含、right/bottom 不含）；越界自动收敛，不足 1px 返回 false
 bool CropImage(const ImageBGRA& src, const RECT& px, ImageBGRA& out);
 
+// 按最长边缩放出缩略图（盒式降采样，双线性会糊掉文字）。
+// 用途：长截屏结果可达数万像素高，而 D3D11 纹理单边上限只有 16384，
+// 直接建 SRV 会失败（界面上「上次截图」一片空白），必须先降采样。
+// src 已在 maxDim 以内时直接整份拷贝（不做无谓的缩放）。
+bool MakeThumbnail(const ImageBGRA& src, UINT maxDim, ImageBGRA& out);
 // 存图（系统 WIC 编码器）：format 取 settings.h 的 ShotFormat，format 越界时按 PNG 处理。
 // 注意：WIC 没有公开的编码质量设置接口（编码器的 IPropertyBag2 写不进去），
 // JPEG 只能用编码器自身的默认质量，故没有 quality 参数

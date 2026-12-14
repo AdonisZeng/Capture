@@ -65,6 +65,9 @@ struct AppState
     bool wantPause       = false;   // 暂停录制（仅 Recording 且未暂停时有效）
     bool wantResume      = false;   // 继续录制（仅已暂停时有效）
     bool wantShot        = false;
+    // 长截屏（滚动截图）：与 wantShot 走同一条「隐藏主窗口 → 等新帧 → 框选」流程，
+    // 区别只在框选里自动选中「长截屏」动作（见 main.cpp 的 DoShot(bool)）
+    bool wantLongShot    = false;
     bool wantShowWindow  = false;
     bool wantSettingsPage = false;
     bool wantQuit        = false;

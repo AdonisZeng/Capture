@@ -104,6 +104,75 @@ bool CropImage(const ImageBGRA& src, const RECT& px, ImageBGRA& out)
     return true;
 }
 
+bool MakeThumbnail(const ImageBGRA& src, UINT maxDim, ImageBGRA& out)
+{
+    out.Clear();
+    if (!src.Valid() || maxDim == 0)
+        return false;
+
+    const UINT longest = src.w > src.h ? src.w : src.h;
+    if (longest <= maxDim)
+    {
+        // 已在限内：整份拷贝（长截屏常见 800×12000，这类仍可能超 VRAM，
+        // 但尺寸合法，直接交给调用方按需决定）
+        out.w = src.w;
+        out.h = src.h;
+        out.pixels = src.pixels;
+        return true;
+    }
+
+    // 等比缩到最长边 = maxDim。盒式平均：长截图里的文字若用双线性会被抹成灰雾，
+    // 盒式平均至少保留明暗对比（缩略图只需辨认内容，不求锐利）
+    const double scale = (double)maxDim / (double)longest;
+    UINT dw = (UINT)((double)src.w * scale + 0.5);
+    UINT dh = (UINT)((double)src.h * scale + 0.5);
+    if (dw < 1) dw = 1;
+    if (dh < 1) dh = 1;
+
+    out.w = dw;
+    out.h = dh;
+    const size_t dstStride = (size_t)dw * 4;
+    out.pixels.assign(dstStride * dh, 0);
+    const size_t srcStride = src.Stride();
+
+    // 每个目标像素对应的源矩形（至少 1×1，缩小倍数很大时靠它把整块平均）
+    for (UINT dy = 0; dy < dh; ++dy)
+    {
+        UINT sy0 = (UINT)((double)dy / scale);
+        UINT sy1 = (UINT)((double)(dy + 1) / scale + 0.5);
+        if (sy1 <= sy0) sy1 = sy0 + 1;
+        if (sy1 > src.h) sy1 = src.h;
+        BYTE* drow = out.pixels.data() + dstStride * dy;
+        for (UINT dx = 0; dx < dw; ++dx)
+        {
+            UINT sx0 = (UINT)((double)dx / scale);
+            UINT sx1 = (UINT)((double)(dx + 1) / scale + 0.5);
+            if (sx1 <= sx0) sx1 = sx0 + 1;
+            if (sx1 > src.w) sx1 = src.w;
+
+            unsigned int acc[4] = { 0, 0, 0, 0 };
+            unsigned int n = 0;
+            for (UINT sy = sy0; sy < sy1; ++sy)
+            {
+                const BYTE* s = src.pixels.data() + srcStride * sy + (size_t)sx0 * 4;
+                for (UINT sx = sx0; sx < sx1; ++sx, s += 4)
+                {
+                    acc[0] += s[0]; acc[1] += s[1]; acc[2] += s[2]; acc[3] += s[3];
+                    ++n;
+                }
+            }
+            if (n == 0)
+                n = 1;
+            BYTE* d = drow + (size_t)dx * 4;
+            d[0] = (BYTE)(acc[0] / n);
+            d[1] = (BYTE)(acc[1] / n);
+            d[2] = (BYTE)(acc[2] / n);
+            d[3] = 255;   // 缩略图恒不透明：源 alpha 异常时不能整张透明
+        }
+    }
+    return true;
+}
+
 // ---------------------------------------------------------------------------
 // 保存格式表：只列系统 WIC 自带编码器的格式。
 // WIC 只有解码器、没有编码器的格式（WebP / HEIF / JPEG XL）不在此列——
@@ -399,4 +468,3 @@ bool CopyToClipboard(const ImageBGRA& img)
     CloseClipboard();
     return true;
 }
-

@@ -39,6 +39,16 @@ enum CapSource
     CapSourceCount = 3
 };
 
+// 长截屏里「不随内容滚动的那部分」（固定页头/页脚/侧栏）在拼接图里的填充方式
+// （Settings::longShotFill 取值）。新值只能追加
+enum LongShotFill
+{
+    LongShotFillEdge  = 0,   // 边缘延展：把首屏该列的最后一像素往下拉（默认，最不突兀）
+    LongShotFillSolid = 1,   // 纯色：取该列出现最多的颜色（适合纯色侧栏/背景）
+    LongShotFillBlank = 2,   // 留白：填白色（适合要拿去二次排版、不希望有伪内容）
+    LongShotFillCount = 3
+};
+
 struct Settings
 {
     // ---- 录制 ----
@@ -86,7 +96,7 @@ struct Settings
     int          audioOffsetMs  = 0;      // 音画偏移（毫秒，-200..200，正数 = 音频延后）
 
     // ---- 实时标注（见 src/ui/live_annot.h）----
-    std::wstring hotkeyAnnot    = L"Ctrl+Alt+A";  // 显示/隐藏实时标注层
+    std::wstring hotkeyAnnot    = L"Ctrl+Shift+A";  // 显示/隐藏实时标注层
     int          liveAnnotTool  = 0;   // LiveAnnotTool
     int          liveAnnotColor = 0;   // 调色板索引（与标注编辑器同源）
 
@@ -104,10 +114,23 @@ struct Settings
     int          shotAnnotWidth = 1;     // 线宽档位索引
 
     // ---- 快捷键 ----
-    std::wstring hotkeyCapture  = L"Ctrl+Alt+S";   // 区域截图（占用则回退 Win+Shift+S）
-    std::wstring hotkeyRecord   = L"Ctrl+Alt+R";   // 开始/停止录制
-    std::wstring hotkeyShow     = L"Ctrl+Alt+C";   // 显示主窗口
-    std::wstring hotkeyPause    = L"Ctrl+Alt+P";   // 暂停 / 继续录制
+    // 默认全部 Ctrl+Shift+字母：Ctrl+Alt+* 与大量 IDE / 输入法 / 显卡驱动工具冲突，
+    // 而 Ctrl+Shift+字母在 Windows 上几乎没人注册成全局热键
+    std::wstring hotkeyCapture  = L"Ctrl+Shift+S";  // 区域截图（占用则回退 Win+Shift+S）
+    std::wstring hotkeyRecord   = L"Ctrl+Shift+R";  // 开始/停止录制
+    std::wstring hotkeyShow     = L"Ctrl+Shift+C";  // 显示主窗口
+    std::wstring hotkeyPause    = L"Ctrl+Shift+P";  // 暂停 / 继续录制
+    std::wstring hotkeyLongShot = L"Ctrl+Shift+L";  // 长截屏（滚动截图）
+    // 快捷键方案的迁移版本：0/1 = 老的 Ctrl+Alt 默认值，2 = Ctrl+Shift。
+    // 默认必须是 0：旧配置文件里根本没有这个键，读到的是成员默认值，
+    // 写成 2 会让「老配置」被误判成「已迁移过」，Ctrl+Alt 那套默认值永远搬不过来。
+    // 只在加载时做一次代际迁移，避免每次启动都把用户手动改回的组合搬走
+    int          hotkeyScheme   = 0;
+
+    // ---- 长截屏 ----
+    // 静止区（页头/页脚/侧栏这类不随滚动变化的列）在拼接结果里怎么填。
+    // 详见 LongShotFill 与 screenshot/longshot.h
+    int          longShotFill   = LongShotFillEdge;
 
     // ---- 通用 ----
     bool         autoStart      = false; // 开机自动启动（实际生效以注册表 HKCU Run 为准）

@@ -4,11 +4,19 @@
 //   hdcSrc    源图，只读
 //   hdcBase   源图 + 已提交图形（图像坐标，提交 / 撤销 / 重做时重建）
 //   hdcStill  整屏静态层：背景 + 缩放后的 base + 图片描边
-//   hdcScreen 最终显示层：still + 拖拽预览 + 工具栏 + 提示
+//   hdcScreen 最终显示层：still + 拖拽预览 + 选中框 + 工具栏
 // 拖动预览时只从 still 恢复"上一帧预览占用的矩形"再重画新预览，不做全图 Blt、
 // 不做全图缩放；WM_PAINT 也只贴脏区。这是唯一能做到跟手的形态。
 // 缩放只发生在 base -> still 这一跳，所有图形坐标永远是图像像素，
 // 因此输出尺寸与输入严格一致，也不受显示器缩放影响。
+//
+// 图形画完之后仍可调整（移动 / 缩放 / 删除）：
+//   选择工具单击图形  -> 选中（虚线框 + 8 个手柄）
+//   任意工具单击图形  -> 同样能选中（零位移的按下-松开不会画出任何图形）
+//   拖手柄            -> 改大小（文字/序号拖手柄改字号，四角可用）
+//   拖图形内部        -> 挪位置（图像边缘会夹住，至少留 16px 在画面内）
+//   双击文字图形      -> 重新编辑文字内容
+//   Del               -> 删除选中图形；方向键微调 1px（Shift=10px）
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
 #include <objidl.h>      // gdiplus.h 需要 IStream：WIN32_LEAN_AND_MEAN 下 windows.h 不含 OLE 头
@@ -47,11 +55,16 @@ constexpr int kRadius   = 8;
 constexpr int kMargin   = 16;
 constexpr int kImgGap   = 14;
 constexpr int kFontPx   = 14;
-constexpr int kHintPx   = 13;
 constexpr int kSwatch   = 30;
 constexpr int kWidthBtn = 40;
-constexpr int kMinBtnW  = 56;
+// 9 个工具 + 4 个动作按钮要挤进一行：按钮最小宽度与内边距都比主界面小一档，
+// 真的挤不下时 LayoutUI 会自动换行（窄屏/高 DPI 下不至于把按钮推到屏幕外）
+constexpr int kMinBtnW  = 46;
+constexpr int kToolPad  = 8;
 constexpr int kEndBtnW  = 64;
+constexpr int kSelHandlePx = 4;   // 选中框手柄半边长（屏幕像素）
+constexpr int kSelHitPx    = 7;   // 手柄命中半径（屏幕像素）
+constexpr int kSelMinSize  = 4;   // 拖动缩放时图形的最小边长（图像像素）
 
 // 调色板：固定 8 色，不做自定义取色。白/黑各留一个，深浅截图都能看见
 struct Swatch
@@ -76,7 +89,7 @@ const int kWidths[] = { 2, 4, 7, 11, 16 };
 constexpr int kWidthCount = (int)(sizeof(kWidths) / sizeof(kWidths[0]));
 
 const wchar_t kToolText[AnnotateToolCount][8] = {
-    L"矩形", L"椭圆", L"直线", L"箭头", L"画笔", L"高亮", L"文字", L"序号"
+    L"矩形", L"椭圆", L"直线", L"箭头", L"画笔", L"高亮", L"文字", L"序号", L"选择"
 };
 
 // 文字字号与序号徽章半径：按线宽档位索引取，均以「屏幕显示像素」定义，
@@ -85,8 +98,6 @@ const int kTextPx[5]   = { 18, 24, 32, 42, 56 };
 const int kNumberRpx[5] = { 14, 18, 22, 28, 34 };
 
 const wchar_t kClassName[] = L"CaptureAnnotateClass";
-const wchar_t kHint[] =
-    L"拖拽绘制（文字/序号单击）· Ctrl+Z 撤销 · Ctrl+Y 重做 · 回车完成 · Esc 取消";
 
 // Esc 兜底轮询：窗口失去焦点后收不到 WM_KEYDOWN，与框选遮罩同策略
 constexpr UINT_PTR kEscTimer   = 1;
@@ -100,6 +111,7 @@ enum
     BtnUndo  = BtnTool0 + AnnotateToolCount,
     BtnRedo,
     BtnClear,
+    BtnDelete,
     BtnCancel,
     BtnDone,
     BtnColor0,                                     // [BtnColor0, BtnColor0 + kPaletteCount)
@@ -117,6 +129,17 @@ struct Op
     // 序号工具：width 存的是「图像坐标下的徽章半径」，number 是编号
     std::wstring text;
     int          number = 0;
+    // 文字的实际排版尺寸（图像像素，提交 / 改字号时用 GDI+ 量一次）。
+    // 选中框、脏区、命中测试都靠它贴合文字本身，而不是按字数估算
+    int          boxW = 0, boxH = 0;
+};
+
+// 选中框的手柄编号（顺序与 SelHandleCenters 填出的数组一致）
+enum SelGrip
+{
+    SelNone = -1,
+    SelTL = 0, SelT, SelTR, SelR, SelBR, SelB, SelBL, SelL,
+    SelMove,
 };
 struct Ctx
 {
@@ -142,7 +165,7 @@ struct Ctx
     void*   bitsSrc  = nullptr;
     void*   bitsBase = nullptr;
 
-    HFONT hFont = nullptr, hFontSmall = nullptr;
+    HFONT hFont = nullptr;
 
     AnnotateStyle style;
 
@@ -161,11 +184,25 @@ struct Ctx
 
     int  hover = BtnNone;
     RECT panel{};
-    RECT hintRect{};
     RECT btnTool[AnnotateToolCount]{};
-    RECT btnUndo{}, btnRedo{}, btnClear{}, btnCancel{}, btnDone{};
+    RECT btnUndo{}, btnRedo{}, btnClear{}, btnDelete{}, btnCancel{}, btnDone{};
     RECT btnColor[kPaletteCount]{};
     RECT btnWidth[kWidthCount]{};
+
+    // ---- 选中 / 调整已有图形 ----
+    // selOp 是 ops 的下标。拖动期间不重建 base/still，而是先把该图形从
+    // base/still 里摘掉（selLive），之后每帧只恢复/重画脏区 —— 与绘制预览同一套增量路径
+    int   selOp       = -1;
+    int   selGrip     = SelNone;
+    bool  selDragging = false;
+    bool  selLive     = false;
+    RECT  selDirty{};                // 选中框上次占用的客户区矩形（空 = 没画过）
+    Op    dragOp;                    // 拖动中的图形副本（松手才写回 ops）
+    int   clickOp     = -1;          // 本次按下命中的图形：零位移松开即选中它
+    POINT selDownImg{};
+    RECT  selDownBounds{};
+    Op    selDownOp;                 // 按下瞬间的副本：增量基于它算，避免累积误差
+    int   editingOp   = -1;          // 双击文字图形：正在改的是哪一个（-1 = 新建）
 
     bool escDown = true;             // Esc 边沿检测（进入时视为已按下，必须松开再按）
     bool done = false;
@@ -267,6 +304,58 @@ void SetupGraphics(Gdiplus::Graphics& g)
     g.SetCompositingQuality(Gdiplus::CompositingQualityHighQuality);
 }
 
+// 文字用字体：与主界面同源（微软雅黑），取不到时回退 Arial。
+// FontFamily 的赋值运算符是私有的，只能用指针二选一，不能重新赋值
+Gdiplus::Font* MakeTextFont(float px, bool bold)
+{
+    static Gdiplus::FontFamily familyYaHei(L"Microsoft YaHei");
+    static Gdiplus::FontFamily familyArial(L"Arial");
+    Gdiplus::FontFamily* family = familyYaHei.IsAvailable()
+                                      ? &familyYaHei : &familyArial;
+    return new Gdiplus::Font(family, (Gdiplus::REAL)(px < 4.0f ? 4.0f : px),
+                             bold ? Gdiplus::FontStyleBold : Gdiplus::FontStyleRegular,
+                             Gdiplus::UnitPixel);
+}
+
+// 文字的实际排版尺寸（图像像素）。失败时返回 false，由调用方退回估算值
+bool MeasureTextOp(const Op& op, int& w, int& h)
+{
+    w = 0;
+    h = 0;
+    if (op.text.empty())
+        return false;
+    Gdiplus::Bitmap probe(1, 1, PixelFormat32bppPARGB);
+    Gdiplus::Graphics g(&probe);
+    SetupGraphics(g);
+    Gdiplus::Font* font = MakeTextFont(op.width, false);
+    Gdiplus::StringFormat fmt;
+    fmt.SetFormatFlags(Gdiplus::StringFormatFlagsNoWrap | Gdiplus::StringFormatFlagsNoClip);
+    Gdiplus::RectF box;
+    if (g.MeasureString(op.text.c_str(), -1, font,
+                        Gdiplus::PointF(0.0f, 0.0f), &fmt, &box) != Gdiplus::Ok)
+    {
+        delete font;
+        return false;
+    }
+    delete font;
+    w = (int)ceilf(box.Width);
+    h = (int)ceilf(box.Height);
+    return w > 0 && h > 0;
+}
+
+// 重算 op 的排版尺寸（文字用；序号/图形不需要）
+void UpdateOpMetrics(Op& op)
+{
+    if (op.tool != AnnotateText)
+        return;
+    int w = 0, h = 0;
+    if (MeasureTextOp(op, w, h))
+    {
+        op.boxW = w;
+        op.boxH = h;
+    }
+}
+
 void DrawPolyline(Gdiplus::Graphics& g, const Gdiplus::Pen& pen,
                   const std::vector<POINT>& pts)
 {
@@ -313,19 +402,14 @@ void DrawTextOp(Gdiplus::Graphics& g, const Op& op, POINT at)
 {
     if (op.text.empty())
         return;
-    // FontFamily 的赋值运算符是私有的，只能用指针二选一，不能重新赋值
-    Gdiplus::FontFamily familyYaHei(L"Microsoft YaHei");
-    Gdiplus::FontFamily familyArial(L"Arial");
-    Gdiplus::FontFamily* family = familyYaHei.IsAvailable()
-                                      ? &familyYaHei : &familyArial;
-    Gdiplus::Font font(family, (Gdiplus::REAL)op.width, Gdiplus::FontStyleRegular,
-                       Gdiplus::UnitPixel);
+    Gdiplus::Font* font = MakeTextFont(op.width, false);
     Gdiplus::SolidBrush br(MakeColor(op.color, 255));
     Gdiplus::StringFormat fmt;
     fmt.SetFormatFlags(Gdiplus::StringFormatFlagsNoWrap | Gdiplus::StringFormatFlagsNoClip);
-    g.DrawString(op.text.c_str(), -1, &font, Gdiplus::PointF((Gdiplus::REAL)at.x,
-                                                             (Gdiplus::REAL)at.y),
+    g.DrawString(op.text.c_str(), -1, font, Gdiplus::PointF((Gdiplus::REAL)at.x,
+                                                           (Gdiplus::REAL)at.y),
                  &fmt, &br);
+    delete font;
 }
 
 // 序号：实心圆 + 白色数字。半径存在 op.width（图像坐标）
@@ -339,11 +423,7 @@ void DrawNumberOp(Gdiplus::Graphics& g, const Op& op, POINT at)
 
     wchar_t num[16] = {};
     swprintf_s(num, L"%d", op.number);
-    Gdiplus::FontFamily familyYaHei(L"Microsoft YaHei");
-    Gdiplus::FontFamily familyArial(L"Arial");
-    Gdiplus::FontFamily* family = familyYaHei.IsAvailable()
-                                      ? &familyYaHei : &familyArial;
-    Gdiplus::Font font(family, r * 1.15f, Gdiplus::FontStyleBold, Gdiplus::UnitPixel);
+    Gdiplus::Font* font = MakeTextFont(r * 1.15f, true);
     // 数字颜色按徽章底色亮度取反：选「白」时白字压白底完全看不见。
     // 注意 op.color 存的是 COLORREF（如 0x00FFFFFF），不是调色板下标 ——
     // 拿它去索引 kPalette 会取到另一档颜色（白 0xFFFFFF % 8 = 7 = 黑），
@@ -357,10 +437,11 @@ void DrawNumberOp(Gdiplus::Graphics& g, const Op& op, POINT at)
     fmt.SetAlignment(Gdiplus::StringAlignmentCenter);
     fmt.SetLineAlignment(Gdiplus::StringAlignmentCenter);
     fmt.SetFormatFlags(Gdiplus::StringFormatFlagsNoWrap);
-    g.DrawString(num, -1, &font, Gdiplus::RectF((Gdiplus::REAL)at.x - r,
-                                                (Gdiplus::REAL)at.y - r,
-                                                r * 2, r * 2),
+    g.DrawString(num, -1, font, Gdiplus::RectF((Gdiplus::REAL)at.x - r,
+                                               (Gdiplus::REAL)at.y - r,
+                                               r * 2, r * 2),
                  &fmt, &numberBrush);
+    delete font;
 }
 
 void DrawOp(Gdiplus::Graphics& g, const Op& op)
@@ -473,12 +554,19 @@ bool OpHasExtent(const Op& op)
 void ComposeAll(Ctx& c);
 void ComposeChrome(Ctx& c);
 void ClearPreview(Ctx& c);
+void DrawSelection(Ctx& c);
+void ClearSelection(Ctx& c);
+void CommitSelDrag(Ctx& c);   // Finish 在拖动中被打断时要靠它写回图形
+void DeleteSelected(Ctx& c);
+void ApplyStyleToSelection(Ctx& c);
 // 文字输入态（定义在窗口过程之前，但按钮/完成/取消都要先能调用）
 void CommitTextInput(Ctx& c);
 void StopTextInput(Ctx& c);
 void DrawTextInput(Ctx& c);
 void RebuildStill(Ctx& c);
 void UpdateStillRegion(Ctx& c, const RECT& imgDirty);
+void UpdatePreviewOp(Ctx& c, const Op& op);
+void UpdatePreview(Ctx& c);
 
 void RebuildBase(Ctx& c)
 {
@@ -492,44 +580,53 @@ void RebuildBase(Ctx& c)
         DrawOp(g, op);
 }
 
-// 图形的图像坐标包围盒（含线宽与箭头头部余量）。
-// 脏区宁可略大也不能小：漏掉边缘会在屏幕上留下一条擦不掉的旧像素
-RECT OpImageBounds(const Op& op, int extra)
+// 除 index 之外的图形重画到 base（拖动已有图形时把该图形摘出来，
+// 让它只存在于预览层：否则每帧都要整图重建才能看到它跟着手走）
+void RebuildBaseSkipping(Ctx& c, int index)
+{
+    if (!c.hdcBase || !c.hdcSrc)
+        return;
+    BitBlt(c.hdcBase, 0, 0, c.imgW, c.imgH, c.hdcSrc, 0, 0, SRCCOPY);
+
+    Gdiplus::Graphics g(c.hdcBase);
+    SetupGraphics(g);
+    for (int i = 0; i < (int)c.ops.size(); ++i)
+    {
+        if (i == index)
+            continue;
+        DrawOp(g, c.ops[(size_t)i]);
+    }
+}
+
+// 图形的几何包围盒（图像坐标，不含线宽余量）：选中框、缩放映射都基于它，
+// 这样手柄永远贴在图形本身而不是浮在线宽之外
+RECT OpTightBounds(const Op& op)
 {
     if (op.pts.empty())
         return RECT{ 0, 0, 0, 0 };
 
-    // 文字与序号不是「首尾两点围出的框」，包围盒要按内容算：
-    // 文字按字号估宽（中文按 1 字宽、ASCII 按 0.55 字宽），序号按半径。
-    // 宁可估大也不能估小——脏区漏了会在屏幕上留下擦不掉的旧像素
     if (op.tool == AnnotateText || op.tool == AnnotateNumber)
     {
         const POINT a0 = op.pts.front();
         const float r = op.width;
-        int w = 0;
         if (op.tool == AnnotateNumber)
         {
-            w = (int)(r * 2.0f) + 4;
+            const int ir = (int)(r + 0.5f);
+            return RECT{ a0.x - ir, a0.y - ir, a0.x + ir, a0.y + ir };
         }
-        else
+        int w = op.boxW;
+        int h = op.boxH;
+        if (w <= 0 || h <= 0)
         {
-            // 文字宽度按字宽估算（脏区宁大勿小）：ASCII 用 0.75 个字宽，
-            // 原来取 0.55 对大写/宽字符明显偏窄，提交后屏幕上尾部会被 still 截掉，
-            // 与输出图（取自 base，完整）不一致
+            // 还没量过（旧图形 / 量失败）：按字数估一个，只用于兜底
             float adv = 0.0f;
             for (wchar_t ch : op.text)
                 adv += (ch < 0x2E80) ? 0.75f : 1.05f;
-            w = (int)(adv * r) + (int)(r * 2.0f);   // 末字留两个字宽的余量
+            w = (int)(adv * r) + (int)(r * 0.5f);
+            h = (int)(r * 1.3f);
         }
-        // 序号徽章是以 a0 为圆心的实心圆，包围盒的 top 必须减半径，
-        // 否则提交后只把下半圆刷进 still，屏幕上看不到整枚徽章（输出却是完整的）
-        const int radius = (op.tool == AnnotateNumber) ? (int)r : 0;
-        const int h = (int)(r * (op.tool == AnnotateNumber ? 2.0f : 1.6f)) + 4;
-        RECT rb{ a0.x - radius, a0.y - radius,
-                 a0.x + w, a0.y + radius + (h - radius) };
-        const int pad0 = extra;
-        rb.left -= pad0; rb.top -= pad0; rb.right += pad0; rb.bottom += pad0;
-        return rb;
+        const int top = a0.y - (int)(r * 0.2f);   // DrawString 在落点上方留了行距
+        return RECT{ a0.x, top, a0.x + w, top + h };
     }
 
     RECT r{ op.pts.front().x, op.pts.front().y, op.pts.front().x, op.pts.front().y };
@@ -540,7 +637,20 @@ RECT OpImageBounds(const Op& op, int extra)
         if (p.x > r.right)  r.right  = p.x;
         if (p.y > r.bottom) r.bottom = p.y;
     }
-    const int pad = (int)(op.width * 5.0f) + extra;
+    return r;
+}
+
+// 图形的图像坐标脏区包围盒（含线宽与箭头头部余量）。
+// 脏区宁可略大也不能小：漏掉边缘会在屏幕上留下一条擦不掉的旧像素
+RECT OpImageBounds(const Op& op, int extra)
+{
+    RECT r = OpTightBounds(op);
+    if (r.right < r.left || r.bottom < r.top)
+        return RECT{ 0, 0, 0, 0 };
+
+    int pad = extra + 2;
+    if (op.tool != AnnotateText && op.tool != AnnotateNumber)
+        pad += (int)(op.width * 3.0f);   // 线宽 / 箭头头部 / 圆头端点
     r.left   -= pad;
     r.top    -= pad;
     r.right  += pad;
@@ -554,6 +664,9 @@ RECT OpImageBounds(const Op& op, int extra)
 void PushSnapshot(Ctx& c, std::vector<Op> next, const RECT* dirty)
 {
     c.ops = std::move(next);
+    // 历史变化后选中下标可能失效（撤销/重做/清空都会换掉整个列表）
+    if (c.selOp >= (int)c.ops.size())
+        c.selOp = -1;
     c.snaps.resize((size_t)c.snapIdx + 1);   // 丢弃撤销后新提交所覆盖的重做分支
     c.snaps.push_back(c.ops);
     c.snapIdx = (int)c.snaps.size() - 1;
@@ -572,6 +685,7 @@ void PushSnapshot(Ctx& c, std::vector<Op> next, const RECT* dirty)
 
 void Commit(Ctx& c, Op&& op)
 {
+    UpdateOpMetrics(op);
     const RECT dirty = OpImageBounds(op, 2);
     c.ops.push_back(std::move(op));
     PushSnapshot(c, std::move(c.ops), &dirty);
@@ -586,6 +700,8 @@ void Commit(Ctx& c, Op&& op)
 void RestoreSnapshot(Ctx& c)
 {
     c.ops = c.snaps[(size_t)c.snapIdx];
+    if (c.selOp >= (int)c.ops.size())
+        c.selOp = -1;
     RebuildBase(c);
     RebuildStill(c);
     ComposeAll(c);
@@ -611,6 +727,7 @@ void ClearAll(Ctx& c)
 {
     if (c.ops.empty())
         return;
+    c.selOp = -1;
     PushSnapshot(c, {}, nullptr);   // 清空同样进历史，可撤销
 }
 // ---------------------------------------------------------------------------
@@ -683,11 +800,6 @@ void DrawWidthButton(Ctx& c, HDC dc, const RECT& r, int px, bool active, bool ho
     DeleteObject(br);
 }
 
-void DrawHint(Ctx& c)
-{
-    DrawTextIn(c.hdcScreen, c.hFontSmall, c.hintRect, kHint, kTextDim, DT_CENTER);
-}
-
 void DrawPanel(Ctx& c)
 {
     HDC dc = c.hdcScreen;
@@ -702,6 +814,8 @@ void DrawPanel(Ctx& c)
     DrawButton(c, dc, c.btnUndo,  L"撤销", false, c.hover == BtnUndo,  canUndo);
     DrawButton(c, dc, c.btnRedo,  L"重做", false, c.hover == BtnRedo,  canRedo);
     DrawButton(c, dc, c.btnClear, L"清空", false, c.hover == BtnClear, !c.ops.empty());
+    DrawButton(c, dc, c.btnDelete, L"删除", false, c.hover == BtnDelete,
+               c.selOp >= 0 && c.selOp < (int)c.ops.size());
 
     DrawButton(c, dc, c.btnCancel, L"取消", false, c.hover == BtnCancel);
     DrawButton(c, dc, c.btnDone,   L"完成", true,  c.hover == BtnDone);
@@ -736,10 +850,11 @@ void LayoutUI(Ctx& c)
     const int swatch = Scale(c, kSwatch);
     const int wbtn   = Scale(c, kWidthBtn);
     const int margin = Scale(c, kMargin);
+    const int tpad   = Scale(c, kToolPad);
 
     auto btnW = [&](const wchar_t* s, int minW)
     {
-        const int w = TextWidth(dc, c.hFont, s) + pad * 2;
+        const int w = TextWidth(dc, c.hFont, s) + tpad * 2;
         return w < minW ? minW : w;
     };
 
@@ -747,19 +862,47 @@ void LayoutUI(Ctx& c)
     const int actW  = btnW(L"撤销", Scale(c, kMinBtnW));
     const int endW  = btnW(L"取消", Scale(c, kEndBtnW));
 
-    // 行 1：工具 | 撤销/重做/清空 | 取消/完成
-    int row1W = AnnotateToolCount * toolW + (AnnotateToolCount - 1) * gap;
-    row1W += gap * 2 + actW * 3 + gap * 2;
+    // 行 1：9 个工具 + 撤销/重做/清空/删除 + 取消/完成。
+    // 这一行在小屏幕或高 DPI 下会超出可用宽度，故按实际窗口宽度决定是否换行：
+    // 硬挤成一行会让首尾按钮跑到屏幕外（点不到，也没法用键盘替代）
+    const int maxRowW = c.winW - margin * 2 - pad * 2;
+    const int actCount = 4;   // 撤销 / 重做 / 清空 / 删除
+    const int toolsW = AnnotateToolCount * toolW + (AnnotateToolCount - 1) * gap;
+    int row1W = toolsW;
+    row1W += gap * 2 + actW * actCount + (actCount - 1) * gap;
     row1W += gap * 2 + endW * 2 + gap;
+
     // 行 2：8 个色块 | 5 个线宽档
     int row2W = kPaletteCount * swatch + (kPaletteCount - 1) * gap;
     row2W += gap * 2 + kWidthCount * wbtn + (kWidthCount - 1) * gap;
 
-    const int panelW = (row1W > row2W ? row1W : row2W) + pad * 2;
-    const int panelH = pad * 2 + btnH + gap + swatch;
+    // 行 3（仅换行时用到）：动作按钮单独一行
+    const int wrapW = (actW * actCount + (actCount - 1) * gap) + gap * 2 + endW * 2 + gap;
+
+    const bool wrap = row1W > maxRowW;
+    // 换行后工具行仍按 toolsW 单行铺开（见下方按钮布局），而 toolsW 本身
+    // 也可能超过 maxRowW（工具最多、按钮最宽的那一档）。故换行时面板宽度
+    // 必须把 toolsW 也算进去，否则工具行会溢出面板、首尾按钮跑到屏幕外——
+    // 这正是加换行分支要避免的情形。极端情况下（toolsW 仍超屏）宁可让
+    // 面板宽到屏幕外也保持按钮可达：面板本身是居中绘制的，超出部分仍可点
+    int panelW = 0;
+    if (wrap)
+    {
+        panelW = row2W > wrapW ? row2W : wrapW;
+        if (toolsW > panelW)
+            panelW = toolsW;
+    }
+    else
+    {
+        panelW = row1W > row2W ? row1W : row2W;
+    }
+    panelW += pad * 2;
+    const int panelH = pad * 2 + (wrap ? btnH * 2 + gap : btnH) + gap + swatch;
 
     c.panel.left   = (c.winW - panelW) / 2;
     c.panel.top    = c.winH - margin - panelH;
+    if (c.panel.top < margin)
+        c.panel.top = margin;   // 屏幕太矮时宁可压住图片，也不让工具栏跑到屏幕外
     c.panel.right  = c.panel.left + panelW;
     c.panel.bottom = c.panel.top + panelH;
 
@@ -772,16 +915,20 @@ void LayoutUI(Ctx& c)
         c.btnTool[i] = RECT{ x, y1, x + toolW, y1 + btnH };
         x += toolW + gap;
     }
-    x += gap;
-    c.btnUndo  = RECT{ x, y1, x + actW, y1 + btnH };  x += actW + gap;
-    c.btnRedo  = RECT{ x, y1, x + actW, y1 + btnH };  x += actW + gap;
-    c.btnClear = RECT{ x, y1, x + actW, y1 + btnH };
+    const int yAct = wrap ? (y1 + btnH + gap) : y1;
+    x = x0;
+    if (!wrap)
+        x += AnnotateToolCount * toolW + (AnnotateToolCount - 1) * gap + gap * 2;
+    c.btnUndo   = RECT{ x, yAct, x + actW, yAct + btnH };  x += actW + gap;
+    c.btnRedo   = RECT{ x, yAct, x + actW, yAct + btnH };  x += actW + gap;
+    c.btnClear  = RECT{ x, yAct, x + actW, yAct + btnH };  x += actW + gap;
+    c.btnDelete = RECT{ x, yAct, x + actW, yAct + btnH };
 
-    // 取消/完成贴右（面板宽度取两行最大值时，右对齐才不会留一段空当）
-    c.btnDone   = RECT{ c.panel.right - pad - endW, y1, c.panel.right - pad, y1 + btnH };
-    c.btnCancel = RECT{ c.btnDone.left - gap - endW, y1, c.btnDone.left - gap, y1 + btnH };
+    // 取消/完成贴右（面板宽度取各行最大值时，右对齐才不会留一段空当）
+    c.btnDone   = RECT{ c.panel.right - pad - endW, yAct, c.panel.right - pad, yAct + btnH };
+    c.btnCancel = RECT{ c.btnDone.left - gap - endW, yAct, c.btnDone.left - gap, yAct + btnH };
 
-    const int y2 = y1 + btnH + gap;
+    const int y2 = (wrap ? yAct : y1) + btnH + gap;
     x = x0;
     for (int i = 0; i < kPaletteCount; ++i)
     {
@@ -796,10 +943,8 @@ void LayoutUI(Ctx& c)
     }
 
     // ---- 图片显示区域 ----
-    const int hintH = Scale(c, kHintPx) + Scale(c, 10);
-    c.hintRect = RECT{ margin, Scale(c, kMargin), c.winW - margin, Scale(c, kMargin) + hintH };
-
-    const int top    = c.hintRect.bottom + Scale(c, 6);
+    // 顶部不再画操作提示（会挡住截图内容），图片直接顶到上边距
+    const int top    = margin;
     const int availW = c.winW - margin * 2;
     int       availH = c.panel.top - Scale(c, kImgGap) - top;
     if (availH < 1)
@@ -930,7 +1075,7 @@ RECT PreviewDirty(const Ctx& c, const Op& op)
 
 // 预览用世界变换直接画到显示层：坐标仍是图像坐标，线宽随 scale 缩放，
 // 因此与最终烧进输出的样子一致（不必再维护一层"图像尺寸的合成图"）
-void DrawPreview(Ctx& c, const Op& op)
+void DrawPreview(Ctx& c, const Op& op, bool startDot)
 {
     Gdiplus::Graphics g(c.hdcScreen);
     g.SetSmoothingMode(Gdiplus::SmoothingModeAntiAlias);
@@ -941,6 +1086,8 @@ void DrawPreview(Ctx& c, const Op& op)
     DrawOp(g, op);
 
     // 刚按下还没位移：画一个起点圆点，给"已经开始"的即时反馈
+    if (!startDot)
+        return;
     const int dx = c.ptCur.x - c.ptDown.x;
     const int dy = c.ptCur.y - c.ptDown.y;
     if (c.dragging && dx >= -2 && dx <= 2 && dy >= -2 && dy <= 2)
@@ -954,12 +1101,11 @@ void DrawPreview(Ctx& c, const Op& op)
 
 // 拖动中的增量刷新：恢复上一帧预览占用的矩形，再画新预览。
 // 这是流畅度的关键 —— 每次鼠标移动只有两块小区域参与合成
-void UpdatePreview(Ctx& c)
+void UpdatePreviewOp(Ctx& c, const Op& op, bool startDot)
 {
     if (!c.hdcScreen || !c.hdcStill)
         return;
 
-    const Op op = BuildOp(c);   // 一次构建，脏区与绘制共用
     const RECT nd = PreviewDirty(c, op);
     RECT rd = nd;
     if (!IsRectEmpty(&c.previewDirty))
@@ -973,12 +1119,18 @@ void UpdatePreview(Ctx& c)
 
     BitBlt(c.hdcScreen, rd.left, rd.top, rd.right - rd.left, rd.bottom - rd.top,
            c.hdcStill, rd.left, rd.top, SRCCOPY);
-    DrawPreview(c, op);
+    DrawPreview(c, op, startDot);
     c.previewDirty = nd;
 
     InvalidateRect(c.hwnd, &rd, FALSE);
     // 鼠标消息比 WM_PAINT 优先投递，不强制在这里落地的话预览会肉眼可见地滞后
     UpdateWindow(c.hwnd);
+}
+
+void UpdatePreview(Ctx& c)
+{
+    const Op op = BuildOp(c);   // 一次构建，脏区与绘制共用
+    UpdatePreviewOp(c, op, true);
 }
 
 void ClearPreview(Ctx& c)
@@ -999,8 +1151,11 @@ void ComposeAll(Ctx& c)
 
     BitBlt(c.hdcScreen, 0, 0, c.winW, c.winH, c.hdcStill, 0, 0, SRCCOPY);
     SetRectEmpty(&c.previewDirty);
+    // 从空脏区开始，等价于直接画预览
     if (c.dragging)
-        UpdatePreview(c);   // 从空脏区开始，等价于直接画预览
+        UpdatePreview(c);
+    else if (c.selLive && c.selOp >= 0 && c.selOp < (int)c.ops.size())
+        UpdatePreviewOp(c, c.ops[(size_t)c.selOp], false);
 
     // 输入框不属于静态层：整屏重建后必须补画，否则打字时点撤销/换颜色/清空，
     // 输入框会从屏幕上消失（内容还在、输入法仍关联），最长 500ms 后才靠
@@ -1009,7 +1164,7 @@ void ComposeAll(Ctx& c)
         DrawTextInput(c);
 
     DrawPanel(c);
-    DrawHint(c);
+    DrawSelection(c);
 
     InvalidateRect(c.hwnd, nullptr, FALSE);
     UpdateWindow(c.hwnd);
@@ -1029,6 +1184,8 @@ void ComposeChrome(Ctx& c)
 
     BitBlt(c.hdcScreen, pr.left, pr.top, pr.right - pr.left, pr.bottom - pr.top,
            c.hdcStill, pr.left, pr.top, SRCCOPY);
+    // 选中框不属于静态层：工具栏重绘后必须补画，否则悬停一下虚线框就消失了
+    DrawSelection(c);
     DrawPanel(c);
 
     InvalidateRect(c.hwnd, &pr, FALSE);
@@ -1048,6 +1205,7 @@ int HitTest(const Ctx& c, POINT pt)
     if (PtInRect(&c.btnUndo, pt))   return BtnUndo;
     if (PtInRect(&c.btnRedo, pt))   return BtnRedo;
     if (PtInRect(&c.btnClear, pt))  return BtnClear;
+    if (PtInRect(&c.btnDelete, pt)) return BtnDelete;
     if (PtInRect(&c.btnCancel, pt)) return BtnCancel;
     if (PtInRect(&c.btnDone, pt))   return BtnDone;
     for (int i = 0; i < kPaletteCount; ++i)
@@ -1076,6 +1234,16 @@ void Finish(Ctx& c)
         return;
     if (c.textInput)
         CommitTextInput(c);   // 还没回车的那段文字也算数
+    // 正在拖动已有图形时按回车（WM_KEYDOWN VK_RETURN 直调 Finish）：
+    // BeginSelDrag 已经用 RebuildBaseSkipping 把这个图形从 base 摘掉了，
+    // 若只处理 c.dragging，输出（memcpy bitsBase）就会缺这一个图形。
+    // 走 CommitSelDrag 把它写回 ops 并重建 base，与松手同一条路径。
+    // **必须在 ClearSelection 之前**：后者会把 c.selOp 清成 -1，
+    // 而 CommitSelDrag 正是靠 selOp 定位要写回哪一个图形；
+    // 顺序反了它会走 fallback 分支，图形照样丢失
+    if (c.selDragging)
+        CommitSelDrag(c);
+    ClearSelection(c);        // 选中框不属于输出内容
     if (c.dragging)
     {
         c.dragging = false;
@@ -1114,15 +1282,26 @@ void OnButton(Ctx& c, int hit)
         // 切工具前必须收起输入态：否则输入框会留在画面上，输入法也还连着
         if (c.textInput)
             CommitTextInput(c);
+        // 切到别的工具时把选中框收起来：它不属于静态层，
+        // 不收会一直浮在画面上（切工具不重绘整屏，也没人擦它）
+        if (hit - BtnTool0 != c.style.tool)
+            ClearSelection(c);
         c.style.tool = hit - BtnTool0;
     }
     else if (hit >= BtnColor0 && hit < BtnColor0 + kPaletteCount)
+    {
         c.style.color = hit - BtnColor0;
+        ApplyStyleToSelection(c);   // 选中状态下改颜色 = 改这个图形
+    }
     else if (hit >= BtnWidth0 && hit < BtnWidth0 + kWidthCount)
+    {
         c.style.width = hit - BtnWidth0;
+        ApplyStyleToSelection(c);
+    }
     else if (hit == BtnUndo)  { Undo(c);  return; }
     else if (hit == BtnRedo)  { Redo(c);  return; }
     else if (hit == BtnClear) { ClearAll(c); return; }
+    else if (hit == BtnDelete) { DeleteSelected(c); return; }
     else if (hit == BtnCancel) { Cancel(c); return; }
     else if (hit == BtnDone)   { Finish(c); return; }
     else return;
@@ -1160,10 +1339,6 @@ bool InitCtx(Ctx& c, const ImageBGRA& src)
     c.hFont = CreateFontW(-Scale(c, kFontPx), 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE,
                           DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
                           ANTIALIASED_QUALITY, DEFAULT_PITCH, L"Microsoft YaHei");
-    c.hFontSmall = CreateFontW(-Scale(c, kHintPx), 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE,
-                               DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
-                               ANTIALIASED_QUALITY, DEFAULT_PITCH, L"Microsoft YaHei");
-
     c.snaps.clear();
     c.snaps.push_back(c.ops);
     c.snapIdx = 0;
@@ -1177,7 +1352,6 @@ void FreeCtx(Ctx& c)
     DestroyDib(c.hdcStill,  c.hbmStill);
     DestroyDib(c.hdcScreen, c.hbmScreen);
     if (c.hFont)      { DeleteObject(c.hFont);      c.hFont = nullptr; }
-    if (c.hFontSmall) { DeleteObject(c.hFontSmall); c.hFontSmall = nullptr; }
 }
 // ---------------------------------------------------------------------------
 // 文字工具输入态
@@ -1352,6 +1526,20 @@ void CommitTextInput(Ctx& c)
     if (text.size() > 200)
         text.resize(200);
 
+    // 双击已有文字后提交：改的是原图形（位置/字号/颜色都沿用），不是新建一个
+    if (c.editingOp >= 0 && c.editingOp < (int)c.ops.size() &&
+        c.ops[(size_t)c.editingOp].tool == AnnotateText)
+    {
+        std::vector<Op> next = c.ops;
+        Op& op = next[(size_t)c.editingOp];
+        op.text = std::move(text);
+        UpdateOpMetrics(op);
+        c.editingOp = -1;
+        PushSnapshot(c, std::move(next), nullptr);
+        return;
+    }
+    c.editingOp = -1;
+
     Op op;
     op.tool  = AnnotateText;
     op.color = AnnotateColorAt(c.style.color);
@@ -1391,6 +1579,341 @@ void BackspaceText(Ctx& c)
         if (last >= 0xD800 && last <= 0xDBFF && c.textBuf.size() >= 2)
             c.textBuf.pop_back();
     }
+}
+
+// ---------------------------------------------------------------------------
+// 已有图形的选中 / 移动 / 缩放 / 删除
+//
+// 设计要点：拖动期间**不重建 base / still**（整图重建 + 整屏缩放是几十毫秒级，
+// 一跟手就变成幻灯片）。做法与"画新图形"完全一致：
+//   1. 按下时把该图形从 base 摘掉、重刷一次 still（只做一次）；
+//   2. 之后每帧只恢复上一帧预览占用的矩形，再用世界变换把它画到显示层；
+//   3. 松手时写回 ops、重建 base、重刷图形脏区、重画选中框。
+// ---------------------------------------------------------------------------
+RECT SelScreenRect(const Ctx& c, const RECT& img)
+{
+    return RECT{ ScreenX(c, img.left), ScreenY(c, img.top),
+                 ScreenX(c, img.right), ScreenY(c, img.bottom) };
+}
+
+// 选中框（虚线 + 8 个手柄）在客户区的外框，含手柄半宽
+void SelHandleCenters(const Ctx& c, const RECT& img, POINT out[8]);
+
+RECT SelBoxScreen(const Ctx& c, const RECT& img)
+{
+    RECT s = SelScreenRect(c, img);
+    const int hs = Scale(c, kSelHandlePx);
+    InflateRect(&s, hs + 2, hs + 2);
+    return s;
+}
+
+// 画选中框：只画虚线框与手柄，不碰图形本身，所以不需要背景色也不遮挡内容
+void DrawSelBox(Ctx& c, const RECT& img)
+{
+    if (!c.hdcScreen)
+        return;
+    const RECT s = SelBoxScreen(c, img);
+
+    HPEN pen = CreatePen(PS_DOT, 1, kAccent);
+    HGDIOBJ oldPen = SelectObject(c.hdcScreen, pen);
+    HGDIOBJ oldBr  = SelectObject(c.hdcScreen, GetStockObject(NULL_BRUSH));
+    Rectangle(c.hdcScreen, s.left, s.top, s.right, s.bottom);
+    SelectObject(c.hdcScreen, oldBr);
+    SelectObject(c.hdcScreen, oldPen);
+    DeleteObject(pen);
+
+    POINT hc[8];
+    SelHandleCenters(c, img, hc);
+    const int hs = Scale(c, kSelHandlePx);
+    HBRUSH solid = CreateSolidBrush(kAccent);
+    HPEN edge = CreatePen(PS_SOLID, 1, RGB(255, 255, 255));
+    HGDIOBJ oldBr2  = SelectObject(c.hdcScreen, solid);
+    HGDIOBJ oldPen2 = SelectObject(c.hdcScreen, edge);
+    for (int i = 0; i < 8; ++i)
+        Rectangle(c.hdcScreen, hc[i].x - hs, hc[i].y - hs,
+                  hc[i].x + hs + 1, hc[i].y + hs + 1);
+    SelectObject(c.hdcScreen, oldPen2);
+    SelectObject(c.hdcScreen, oldBr2);
+    DeleteObject(edge);
+    DeleteObject(solid);
+}
+
+void SelHandleCenters(const Ctx& c, const RECT& img, POINT out[8])
+{
+    const RECT s = SelScreenRect(c, img);
+    const int mx = (s.left + s.right) / 2;
+    const int my = (s.top + s.bottom) / 2;
+    out[SelTL] = POINT{ s.left,  s.top };
+    out[SelT]  = POINT{ mx,      s.top };
+    out[SelTR] = POINT{ s.right, s.top };
+    out[SelR]  = POINT{ s.right, my };
+    out[SelBR] = POINT{ s.right, s.bottom };
+    out[SelB]  = POINT{ mx,      s.bottom };
+    out[SelBL] = POINT{ s.left,  s.bottom };
+    out[SelL]  = POINT{ s.left,  my };
+}
+
+// 鼠标下的手柄：手柄优先于「拖内部平移」，否则贴边的小图形永远点不到手柄
+int HitSelGrip(const Ctx& c, POINT pt)
+{
+    if (c.selOp < 0 || c.selOp >= (int)c.ops.size())
+        return SelNone;
+    const RECT img = OpTightBounds(c.ops[(size_t)c.selOp]);
+    if (img.right < img.left || img.bottom < img.top)
+        return SelNone;
+
+    POINT hs[8];
+    SelHandleCenters(c, img, hs);
+    const int hit = Scale(c, kSelHitPx);
+    for (int i = 0; i < 8; ++i)
+    {
+        if (pt.x >= hs[i].x - hit && pt.x <= hs[i].x + hit &&
+            pt.y >= hs[i].y - hit && pt.y <= hs[i].y + hit)
+            return i;
+    }
+    RECT s = SelScreenRect(c, img);
+    InflateRect(&s, hit, hit);
+    if (PtInRect(&s, pt))
+        return SelMove;
+    return SelNone;
+}
+
+// 图形命中：点到它的脏区包围盒内即算命中（空心矩形/椭圆也按整个框算，
+// 否则用户必须精确点在线上，实际根本点不中）。重叠时取最上面（最后画的）那个
+int HitOp(const Ctx& c, POINT imgPt)
+{
+    for (int i = (int)c.ops.size() - 1; i >= 0; --i)
+    {
+        const RECT b = OpImageBounds(c.ops[(size_t)i], 3);
+        if (b.right <= b.left || b.bottom <= b.top)
+            continue;
+        if (imgPt.x >= b.left && imgPt.x <= b.right &&
+            imgPt.y >= b.top && imgPt.y <= b.bottom)
+            return i;
+    }
+    return -1;
+}
+
+void DrawSelection(Ctx& c)
+{
+    SetRectEmpty(&c.selDirty);
+    if (c.selOp < 0 || c.selOp >= (int)c.ops.size() || !c.hdcScreen)
+        return;
+    const RECT img = OpTightBounds(c.ops[(size_t)c.selOp]);
+    if (img.right <= img.left || img.bottom <= img.top)
+        return;
+
+    const RECT s = SelBoxScreen(c, img);
+    DrawSelBox(c, img);
+
+    c.selDirty = s;
+    InflateRect(&c.selDirty, 2, 2);
+    InvalidateRect(c.hwnd, &c.selDirty, FALSE);
+}
+
+void ClearSelection(Ctx& c)
+{
+    if (IsRectEmpty(&c.selDirty) || !c.hdcScreen || !c.hdcStill)
+    {
+        SetRectEmpty(&c.selDirty);
+        c.selOp = -1;
+        return;
+    }
+    const RECT rd = c.selDirty;
+    BitBlt(c.hdcScreen, rd.left, rd.top, rd.right - rd.left, rd.bottom - rd.top,
+           c.hdcStill, rd.left, rd.top, SRCCOPY);
+    SetRectEmpty(&c.selDirty);
+    c.selOp = -1;
+    InvalidateRect(c.hwnd, &rd, FALSE);
+}
+
+// 让选中框跟上图形的新位置：先擦旧框，再按新包围盒画一次
+void RefreshSelection(Ctx& c)
+{
+    if (IsRectEmpty(&c.selDirty))
+    {
+        DrawSelection(c);
+        return;
+    }
+    const RECT rd = c.selDirty;
+    BitBlt(c.hdcScreen, rd.left, rd.top, rd.right - rd.left, rd.bottom - rd.top,
+           c.hdcStill, rd.left, rd.top, SRCCOPY);
+    SetRectEmpty(&c.selDirty);
+    InvalidateRect(c.hwnd, &rd, FALSE);
+    DrawSelection(c);
+}
+
+// 按下：记录拖动基准，并把该图形从静态层摘掉（只在按下时做一次）
+void BeginSelDrag(Ctx& c, int opIndex, int grip, POINT imgPt)
+{
+    c.selOp       = opIndex;
+    c.selGrip     = grip;
+    c.selDragging = true;
+    c.selDownImg  = imgPt;
+    c.selDownOp   = c.ops[(size_t)opIndex];
+    c.dragOp      = c.selDownOp;
+    c.selDownBounds = OpTightBounds(c.selDownOp);
+
+    ClearPreview(c);   // 可能还留着"画到一半"的预览
+    RebuildBaseSkipping(c, opIndex);
+    RebuildStill(c);
+    // 静态层已不含该图形，屏幕上那一块还是旧像素：整屏重贴一次（只在按下时发生）
+    BitBlt(c.hdcScreen, 0, 0, c.winW, c.winH, c.hdcStill, 0, 0, SRCCOPY);
+    SetRectEmpty(&c.previewDirty);
+    SetRectEmpty(&c.selDirty);   // 旧选中框已随整屏重贴被抹掉，别再去"恢复"它
+    c.selLive = true;
+}
+
+// 拖动中：按位移算出新的图形几何。所有工具都走同一套「包围盒 + 平移/缩放」，
+// 内部几何按比例映射，因此画完的图形与"重新画一遍"的结果一致
+void UpdateSelDrag(Ctx& c, POINT imgPt)
+{
+    if (!c.selDragging)
+        return;
+
+    const RECT b0 = c.selDownBounds;
+    const int dx = imgPt.x - c.selDownImg.x;
+    const int dy = imgPt.y - c.selDownImg.y;
+    Op op = c.selDownOp;
+
+    if (c.selGrip == SelMove)
+    {
+        // 平移：整体位移。至少留 16px 在画面内，避免一把甩出画布后再也点不到
+        int mx = dx, my = dy;
+        const int keep = 16;
+        if (b0.right + mx < keep)          mx = keep - b0.right;
+        if (b0.left + mx > c.imgW - keep)  mx = c.imgW - keep - b0.left;
+        if (b0.bottom + my < keep)         my = keep - b0.bottom;
+        if (b0.top + my > c.imgH - keep)   my = c.imgH - keep - b0.top;
+        for (POINT& p : op.pts)
+        {
+            p.x += mx;
+            p.y += my;
+        }
+        c.dragOp = std::move(op);
+        return;
+    }
+
+    // 缩放：把按下瞬间的包围盒按手柄方向拉伸，内部点按比例映射
+    RECT nb = b0;
+    const int minS = kSelMinSize;
+    if (c.selGrip == SelTL || c.selGrip == SelL || c.selGrip == SelBL)
+        nb.left = ClampI(b0.left + dx, 0, b0.right - minS);
+    if (c.selGrip == SelTR || c.selGrip == SelR || c.selGrip == SelBR)
+        nb.right = ClampI(b0.right + dx, b0.left + minS, c.imgW);
+    if (c.selGrip == SelTL || c.selGrip == SelT || c.selGrip == SelTR)
+        nb.top = ClampI(b0.top + dy, 0, b0.bottom - minS);
+    if (c.selGrip == SelBL || c.selGrip == SelB || c.selGrip == SelBR)
+        nb.bottom = ClampI(b0.bottom + dy, b0.top + minS, c.imgH);
+
+    const int bw0 = b0.right - b0.left;
+    const int bh0 = b0.bottom - b0.top;
+    const int bw1 = nb.right - nb.left;
+    const int bh1 = nb.bottom - nb.top;
+    const float sx = (bw0 > 0) ? (float)bw1 / (float)bw0 : 1.0f;
+    const float sy = (bh0 > 0) ? (float)bh1 / (float)bh0 : 1.0f;
+
+    auto mapX = [&](int x) { return nb.left + (int)lroundf((float)(x - b0.left) * sx); };
+    auto mapY = [&](int y) { return nb.top + (int)lroundf((float)(y - b0.top) * sy); };
+    for (POINT& p : op.pts)
+    {
+        p.x = mapX(p.x);
+        p.y = mapY(p.y);
+    }
+
+    // 线宽 / 字号 / 徽章半径跟着一起缩放（取两轴的较小值，文字不会横竖不一致）
+    float k = sx < sy ? sx : sy;
+    if (k < 0.05f)
+        k = 0.05f;
+    op.width = c.selDownOp.width * k;
+    if (op.width < 1.0f)
+        op.width = 1.0f;
+    if (op.tool == AnnotateText)
+        UpdateOpMetrics(op);
+    c.dragOp = std::move(op);
+}
+
+// 松手：写回 ops 并重刷。整图重建一次（松手后不再跟手，几十毫秒可接受），
+// 保证 base 与 ops 严格一致，不会因为增量路径留下残影
+void CommitSelDrag(Ctx& c)
+{
+    if (!c.selDragging)
+        return;
+    c.selDragging = false;
+    c.selLive     = false;
+    ClearPreview(c);
+
+    if (c.selOp < 0 || c.selOp >= (int)c.ops.size())
+    {
+        RebuildBase(c);
+        RebuildStill(c);
+        ComposeAll(c);
+        return;
+    }
+
+    c.ops[(size_t)c.selOp] = c.dragOp;
+    RebuildBase(c);
+    RebuildStill(c);
+    ComposeAll(c);   // 整屏重贴：拖动期间屏幕上的预览只存在于显示层
+
+    // 调整几何也是一次可撤销的编辑：撤销后图形回到原来的位置/大小。
+    // 这里不能调 PushSnapshot（它会再重建一次 base/still，白扔几十毫秒），
+    // 只把历史推进一格
+    c.snaps.resize((size_t)c.snapIdx + 1);
+    c.snaps.push_back(c.ops);
+    c.snapIdx = (int)c.snaps.size() - 1;
+    if ((int)c.snaps.size() > kMaxUndo + 1)
+    {
+        c.snaps.erase(c.snaps.begin());
+        --c.snapIdx;
+    }
+}
+
+void DeleteSelected(Ctx& c)
+{
+    if (c.selOp < 0 || c.selOp >= (int)c.ops.size())
+        return;
+    std::vector<Op> next = c.ops;
+    next.erase(next.begin() + c.selOp);
+    c.selOp = -1;
+    SetRectEmpty(&c.selDirty);
+    PushSnapshot(c, std::move(next), nullptr);
+}
+
+// 选中状态下点颜色/线宽 = 直接改这个图形（否则用户得删了重画）
+void ApplyStyleToSelection(Ctx& c)
+{
+    if (c.selOp < 0 || c.selOp >= (int)c.ops.size())
+        return;
+    Op& op = c.ops[(size_t)c.selOp];
+    op.color = AnnotateColorAt(c.style.color);
+    if (op.tool == AnnotateText)
+    {
+        int idx = ClampI(c.style.width, 0, 4);
+        op.width = (float)kTextPx[idx] * (float)c.s100 / 100.0f / c.scale;
+        if (op.width < 6.0f)
+            op.width = 6.0f;
+        UpdateOpMetrics(op);
+    }
+    else if (op.tool == AnnotateNumber)
+    {
+        int idx = ClampI(c.style.width, 0, 4);
+        op.width = (float)kNumberRpx[idx] * (float)c.s100 / 100.0f / c.scale;
+        if (op.width < 4.0f)
+            op.width = 4.0f;
+    }
+    else
+    {
+        op.width = WidthInImage(c, op.tool);
+    }
+
+    std::vector<Op> next = c.ops;
+    const int keep = c.selOp;
+    PushSnapshot(c, std::move(next), nullptr);
+    // PushSnapshot 里可能因为"历史超限"把 selOp 清掉，这里按原下标恢复：
+    // 改的是同一个图形，下标不会变（不恢复的话改完颜色选中框就消失了）
+    c.selOp = keep;
+    DrawSelection(c);
 }
 
 // ---------------------------------------------------------------------------
@@ -1442,7 +1965,18 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
             // escDown 必须在「输入态的 Esc 分支」里置位，即要求看到一次新的按下沿
             const bool down = (GetAsyncKeyState(VK_ESCAPE) & 0x8000) != 0;
             if (down && !c->escDown && !c->textInput)
-                Cancel(*c);
+            {
+                // 与 WM_KEYDOWN 的 Esc 分支保持同一语义：有选中时先取消选中，
+                // 再按一次才取消整次标注。兜底定时器若直接 Cancel，用户按 Esc 想
+                // 取消选中却把整张图的标注全丢了
+                if (c->selOp >= 0)
+                {
+                    ClearSelection(*c);
+                    UpdateWindow(c->hwnd);
+                }
+                else
+                    Cancel(*c);
+            }
             c->escDown = down;
 
             // 光标闪烁：复用同一个 50ms 定时器，每 500ms 翻转一次
@@ -1482,12 +2016,58 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         }
 
         if (wp == VK_RETURN)   { Finish(*c); return 0; }
-        if (wp == VK_ESCAPE)   { Cancel(*c); return 0; }
+        if (wp == VK_ESCAPE)
+        {
+            // 有选中时 Esc 先取消选中（不丢图形、不退出标注），再按一次才取消整次标注
+            if (c->selOp >= 0)
+            {
+                ClearSelection(*c);
+                UpdateWindow(hwnd);
+                return 0;
+            }
+            Cancel(*c);
+            return 0;
+        }
         if (ctrl && (wp == 'Z' || wp == 'Y'))
         {
+            ClearSelection(*c);
             if (wp == 'Y' || shift) Redo(*c);
             else                    Undo(*c);
             return 0;
+        }
+        // Del / Backspace：删除选中的图形（Backspace 只在没有输入框时走这里）
+        if ((wp == VK_DELETE || wp == VK_BACK) && c->selOp >= 0)
+        {
+            DeleteSelected(*c);
+            return 0;
+        }
+        // 方向键微调选中的图形：1px，Shift = 10px（手抖画偏一点时的最后一档精度）
+        if (c->selOp >= 0 && c->selOp < (int)c->ops.size())
+        {
+            const int step = shift ? 10 : 1;
+            int dx = 0, dy = 0;
+            switch (wp)
+            {
+            case VK_LEFT:  dx = -step; break;
+            case VK_RIGHT: dx =  step; break;
+            case VK_UP:    dy = -step; break;
+            case VK_DOWN:  dy =  step; break;
+            default: break;
+            }
+            if (dx || dy)
+            {
+                Op& op = c->ops[(size_t)c->selOp];
+                for (POINT& p : op.pts)
+                {
+                    p.x = ClampI(p.x + dx, -c->imgW, c->imgW * 2);
+                    p.y = ClampI(p.y + dy, -c->imgH, c->imgH * 2);
+                }
+                std::vector<Op> next = c->ops;
+                const int keep = c->selOp;
+                PushSnapshot(*c, std::move(next), nullptr);
+                c->selOp = keep;
+                return 0;
+            }
         }
         return 0;
     }
@@ -1506,17 +2086,59 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
 
         const POINT ip = ClientToImage(*c, pt);
 
+        // 1) 已选中的图形：先判手柄，再判内部平移。这一步必须排在"画新图形"之前，
+        //    否则选中框上的手柄永远点不动（一按就落笔，把图形盖住）
+        if (c->selOp >= 0)
+        {
+            const int g = HitSelGrip(*c, pt);
+            if (g != SelNone)
+            {
+                BeginSelDrag(*c, c->selOp, g, ip);
+                SetCapture(hwnd);
+                UpdatePreviewOp(*c, c->dragOp, false);
+                return 0;
+            }
+        }
+
+        // 2) 点到某个已有图形：记录下来，零位移松开就选中它（"单击选中"）。
+        //    这里不直接选中，否则在图形上画新图形会变成选中旧图形
+        c->clickOp = HitOp(*c, ip);
+
         // 文字 / 序号只响应单击，不走拖拽预览那条路径
         if (c->style.tool == AnnotateText)
         {
             if (c->textInput)
                 CommitTextInput(*c);   // 点到别处 = 先提交上一段输入
+            // 点在已有文字上：不新建，而是选中它（双击才进编辑，见 WM_LBUTTONDBLCLK）
+            if (c->clickOp >= 0 && c->ops[(size_t)c->clickOp].tool == AnnotateText)
+            {
+                ClearSelection(*c);
+                c->selOp = c->clickOp;
+                DrawSelection(*c);
+                UpdateWindow(hwnd);
+                return 0;
+            }
+            c->editingOp = -1;
             StartTextInput(*c, ip);
             return 0;
         }
         if (c->style.tool == AnnotateNumber)
         {
             CommitNumber(*c, ip);
+            return 0;
+        }
+        // 选择工具：不落笔，只用来选中/拖动已有图形
+        if (c->style.tool == AnnotateSelect)
+        {
+            if (c->clickOp >= 0)
+            {
+                ClearSelection(*c);
+                c->selOp = c->clickOp;
+                DrawSelection(*c);
+            }
+            else
+                ClearSelection(*c);
+            UpdateWindow(hwnd);
             return 0;
         }
 
@@ -1584,6 +2206,15 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
     case WM_MOUSEMOVE:
     {
         const POINT pt{ GET_X_LPARAM(lp), GET_Y_LPARAM(lp) };
+        if (c->selDragging)
+        {
+            UpdateSelDrag(*c, ClientToImage(*c, pt));
+            // 顺序很重要：先重画选中框（擦旧框 + 画新框），再画图形预览。
+            // 反过来会被选中框的"恢复旧区域"把刚画好的预览擦掉一块
+            RefreshSelection(*c);
+            UpdatePreviewOp(*c, c->dragOp, false);
+            return 0;
+        }
         if (c->dragging)
         {
             const POINT ip = ClientToImage(*c, pt);
@@ -1611,10 +2242,38 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
 
     case WM_LBUTTONUP:
     {
+        if (c->selDragging)
+        {
+            ReleaseCapture();
+            UpdateSelDrag(*c, ClientToImage(*c, POINT{ GET_X_LPARAM(lp), GET_Y_LPARAM(lp) }));
+            CommitSelDrag(*c);
+            return 0;
+        }
         if (!c->dragging)
             return 0;
         c->dragging = false;
         ReleaseCapture();
+
+        // 零位移（没拖出图形）：如果按在某个已有图形上，就把它选中 ——
+        // 这就是「任意工具下单击已有图形即可调整」的入口
+        if (c->clickOp >= 0)
+        {
+            const POINT pt{ GET_X_LPARAM(lp), GET_Y_LPARAM(lp) };
+            const POINT ip = ClientToImage(*c, pt);
+            const int dx = ip.x - c->ptDown.x;
+            const int dy = ip.y - c->ptDown.y;
+            const bool tiny = (dx <= 2 && dx >= -2 && dy <= 2 && dy >= -2);
+            if (tiny)
+            {
+                c->dragging = false;
+                ClearPreview(*c);
+                ClearSelection(*c);
+                c->selOp = c->clickOp;
+                DrawSelection(*c);
+                UpdateWindow(hwnd);
+                return 0;
+            }
+        }
 
         Op op = BuildOp(*c);
         if (OpHasExtent(op))
@@ -1627,6 +2286,46 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         return 0;
     }
 
+    // 双击已有文字图形 = 重新编辑内容（画偏/打错字不用删了重来）
+    case WM_LBUTTONDBLCLK:
+    {
+        const POINT pt{ GET_X_LPARAM(lp), GET_Y_LPARAM(lp) };
+        if (!PtInRect(&c->imgRect, pt) || HitTest(*c, pt) != BtnNone)
+            return 0;
+        const POINT ip = ClientToImage(*c, pt);
+        const int opIdx = HitOp(*c, ip);
+        if (opIdx < 0)
+            return 0;
+        Op& op = c->ops[(size_t)opIdx];
+        if (op.tool != AnnotateText)
+            return 0;
+
+        ClearSelection(*c);
+        c->selOp     = opIdx;
+        c->editingOp = opIdx;
+        c->style.tool  = AnnotateText;
+        // 用该文字自己的字号作为输入框高度基准：把样式宽度对齐到最接近的档位
+        float wantPx = op.width * c->scale * 100.0f / (float)c->s100;
+        int best = 0;
+        float bestD = 1e9f;
+        for (int i = 0; i < 5; ++i)
+        {
+            const float d = fabsf((float)kTextPx[i] - wantPx);
+            if (d < bestD)
+            {
+                bestD = d;
+                best = i;
+            }
+        }
+        c->style.width = best;
+        StartTextInput(*c, op.pts.front());
+        // 预填原内容：改错别字比整段重打省事
+        c->textBuf = op.text;
+        DrawTextInput(*c);
+        UpdateWindow(hwnd);
+        return 0;
+    }
+
     case WM_SETCURSOR:
     {
         POINT pt{};
@@ -1634,6 +2333,20 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         ScreenToClient(hwnd, &pt);
         const bool overImg = PtInRect(&c->imgRect, pt) != 0;
         const bool overBtn = HitTest(*c, pt) != BtnNone;
+        // 手柄按方向给缩放指针、图形内部给"移动"指针：选中后用户才知道能拖
+        if (overImg && !overBtn && c->selOp >= 0)
+        {
+            const int g = c->selDragging ? c->selGrip : HitSelGrip(*c, pt);
+            switch (g)
+            {
+            case SelTL: case SelBR: SetCursor(LoadCursorW(nullptr, IDC_SIZENWSE)); return TRUE;
+            case SelTR: case SelBL: SetCursor(LoadCursorW(nullptr, IDC_SIZENESW)); return TRUE;
+            case SelL:  case SelR:  SetCursor(LoadCursorW(nullptr, IDC_SIZEWE));   return TRUE;
+            case SelT:  case SelB:  SetCursor(LoadCursorW(nullptr, IDC_SIZENS));   return TRUE;
+            case SelMove:           SetCursor(LoadCursorW(nullptr, IDC_SIZEALL));  return TRUE;
+            default: break;
+            }
+        }
         SetCursor(LoadCursorW(nullptr, (overImg && !overBtn) ? IDC_CROSS : IDC_ARROW));
         return TRUE;
     }
@@ -1733,7 +2446,9 @@ bool RunAnnotator(HINSTANCE hinst, const ImageBGRA& src, ImageBGRA& out,
 
     WNDCLASSEXW wc{};
     wc.cbSize        = sizeof(wc);
-    wc.style         = CS_HREDRAW | CS_VREDRAW;
+    // CS_DBLCLKS：双击已有文字图形进入编辑（改错别字 / 改字号）依赖 WM_LBUTTONDBLCLK，
+    // 没有这个 class style 就永远收不到双击消息
+    wc.style         = CS_HREDRAW | CS_VREDRAW | CS_DBLCLKS;
     wc.lpfnWndProc   = WndProc;
     wc.hInstance     = hinst;
     wc.hCursor       = LoadCursorW(nullptr, IDC_ARROW);

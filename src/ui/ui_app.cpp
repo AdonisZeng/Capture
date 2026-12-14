@@ -24,7 +24,7 @@ constexpr int   kPageCount = 3;
 const char* const kPageNames[kPageCount] = { "截屏", "录屏", "设置" };
 
 // 热键编辑缓冲（与设置页共用，SetHotkeyText 会同步实际生效值）
-constexpr int kHotkeyCount = 5;   // 截图 / 录制 / 显示 / 暂停 / 实时标注
+constexpr int kHotkeyCount = 6;   // 截图 / 录制 / 显示 / 暂停 / 实时标注 / 长截屏
 char g_hkEdit[kHotkeyCount][64] = {};
 // 正在捕获按键的热键行（-1 = 无）。点「更改」后进入，捕获成功自动应用，
 // Esc/切页/再点取消。主循环据此吞掉 WM_HOTKEY，避免按到旧组合误触
@@ -101,18 +101,20 @@ void UiApp::Shutdown()
 
 void UiApp::SetHotkeyText(const std::wstring& capture, const std::wstring& record,
                           const std::wstring& show, const std::wstring& pause,
-                          const std::wstring& annot)
+                          const std::wstring& annot, const std::wstring& longShot)
 {
     ctx_.hotkeyCapture = capture;
     ctx_.hotkeyRecord = record;
     ctx_.hotkeyShow = show;
     ctx_.hotkeyPause = pause;
     ctx_.hotkeyAnnot = annot;
+    ctx_.hotkeyLongShot = longShot;
     CopyToBuf(g_hkEdit[0], sizeof(g_hkEdit[0]), capture);
     CopyToBuf(g_hkEdit[1], sizeof(g_hkEdit[1]), record);
     CopyToBuf(g_hkEdit[2], sizeof(g_hkEdit[2]), show);
     CopyToBuf(g_hkEdit[3], sizeof(g_hkEdit[3]), pause);
     CopyToBuf(g_hkEdit[4], sizeof(g_hkEdit[4]), annot);
+    CopyToBuf(g_hkEdit[5], sizeof(g_hkEdit[5]), longShot);
 }
 
 bool UiApp::ConsumeHotkeyDirty()
@@ -595,7 +597,7 @@ bool ApplyAllHotkeys(const UiContext& ctx)
     // 否则新增一项热键时漏写一个元素，空串会在这里校验失败、整页热键都保存不了
     std::wstring* dst[kHotkeyCount] = {
         &cfg.hotkeyCapture, &cfg.hotkeyRecord, &cfg.hotkeyShow,
-        &cfg.hotkeyPause,   &cfg.hotkeyAnnot,
+        &cfg.hotkeyPause,   &cfg.hotkeyAnnot,  &cfg.hotkeyLongShot,
     };
     std::wstring texts[kHotkeyCount];
     for (int i = 0; i < kHotkeyCount; ++i)
@@ -688,6 +690,7 @@ void DrawSettingsPage(const UiContext& ctx)
         CopyToBuf(g_hkEdit[2], sizeof(g_hkEdit[2]), cfg.hotkeyShow);
         CopyToBuf(g_hkEdit[3], sizeof(g_hkEdit[3]), cfg.hotkeyPause);
         CopyToBuf(g_hkEdit[4], sizeof(g_hkEdit[4]), cfg.hotkeyAnnot);
+        CopyToBuf(g_hkEdit[5], sizeof(g_hkEdit[5]), cfg.hotkeyLongShot);
     }
 
     PageTitle("设置", "全局快捷键在窗口隐藏时依然生效；与应用冲突时会自动回退");
@@ -725,6 +728,7 @@ void DrawSettingsPage(const UiContext& ctx)
         { "显示主窗口", "从托盘恢复窗口",           ctx.hotkeyShow.c_str(),    g_hkEdit[2] },
         { "暂停 / 继续录制", "仅在录制中有效",       ctx.hotkeyPause.c_str(),   g_hkEdit[3] },
         { "实时标注", "录制中显示/隐藏屏幕标注层", ctx.hotkeyAnnot.c_str(),   g_hkEdit[4] },
+        { "长截屏", "滚动截取整个页面（自动滚动）", ctx.hotkeyLongShot.c_str(), g_hkEdit[5] },
     };
 
     for (int i = 0; i < kHotkeyCount; ++i)
@@ -795,7 +799,8 @@ void DrawSettingsPage(const UiContext& ctx)
     }
 
     ImGui::NewLine();
-    ImGui::TextDisabled("格式：修饰键(Ctrl/Alt/Shift/Win) + 键(A-Z / 0-9 / F1-F12)，如 Ctrl+Alt+S");
+    ImGui::TextDisabled("格式：修饰键(Ctrl/Alt/Shift/Win) + 键(A-Z / 0-9 / F1-F12)，如 Ctrl+Shift+S");
+    ImGui::TextDisabled("默认全部为 Ctrl+Shift+字母；与其它程序冲突时自动回退到 Win+Shift / Alt+Shift 同键");
     ImGui::TextDisabled("配置文件：%s",
                         WideToUtf8Str(SettingsFilePath()).c_str());
     ImGui::Unindent(pad);   // 与卡片开头的 Indent 配对，避免缩进泄漏到下方按钮行

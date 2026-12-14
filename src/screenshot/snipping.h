@@ -20,6 +20,8 @@
 //   Esc / 右键 -> 取消
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
+#include <d3d11.h>
+#include <functional>
 #include "screenshot/screenshot.h"
 
 struct AnnotateStyle;   // 定义见 screenshot/annotate.h
@@ -49,6 +51,14 @@ struct SnipSelection
     // 调用方应优先使用它，而不是自己再从帧里裁剪
     bool annotated = false;
     ImageBGRA edited;
+
+    // 选区在虚拟屏坐标系里的矩形（屏幕物理像素）。
+    // 长截屏必须用它去重新开捕获会话，仅靠 px（相对帧）无法定位屏幕上的位置。
+    // 帧来源与虚拟屏坐标不一致时（窗口捕获等）该值可能为全 0，调用方需判空
+    RECT screenPx{};
+    // 框选时命中的目标窗口（单击选窗口时非空；拖拽选区时为光标下最上层窗口或空）。
+    // 长截屏目前统一用「显示器捕获 + 裁剪」，此字段仅供调用方记录/日志用
+    HWND targetWnd = nullptr;
 };
 
 // 模态运行框选：内部自建窗口并跑消息循环，返回前已完成窗口与 GDI 资源销毁。
@@ -63,6 +73,19 @@ struct SnipSelection
 // 由调用方从 ScreenCapture::SourceRect() 取得；取不到传 nullptr）。
 //   多屏时冻结帧必须按它摆放：硬套主显示器矩形会让底图与选区整体错位，
 //   窗口来源更会被拉伸铺满主屏。为空时退回「按主显示器摆放」的旧行为。
+// device 为共享的 D3D11 设备，供「长截屏」在遮罩内部重开捕获会话用；
+//   传 nullptr 时操作栏的「长截屏」按钮仍显示，但点下去只会提示不可用。
+// longShotFill 为长截屏静止区（页头/页脚/侧栏）填充方式，取 settings.h 的 LongShotFill。
+// autoLongShot = true（热键入口）时，选区一确认就直接跑长截屏，不用再点操作栏按钮；
+//   跑完仍回到操作栏让用户选复制/保存/另存为。
+// suspendPreview / resumePreview：长截屏要在同一台显示器上另开 WGC 会话，
+//   而调用方的预览会话此时还开着——两个会话同时拍同一台显示器时后开的那个
+//   拿不到帧（表现为「一直等首帧」）。故引擎运行期间要先停预览、跑完再恢复。
+//   两个回调都可为 nullptr（区域录制等场景本来就没预览）。
 bool RunSnipping(HINSTANCE hinst, const ImageBGRA& frame, SnipSelection& out,
                  bool windowPick, bool actionBar = false,
-                 AnnotateStyle* annotStyle = nullptr, const RECT* srcRect = nullptr);
+                 AnnotateStyle* annotStyle = nullptr, const RECT* srcRect = nullptr,
+                 ID3D11Device* device = nullptr, int longShotFill = 0,
+                 bool autoLongShot = false,
+                 std::function<void()> suspendPreview = nullptr,
+                 std::function<void()> resumePreview = nullptr);

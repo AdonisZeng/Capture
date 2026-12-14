@@ -223,6 +223,8 @@
     <ClInclude Include="src\screenshot\screenshot.h" />
     <ClInclude Include="src\screenshot\snipping.h" />
     <ClInclude Include="src\screenshot\annotate.h" />
+    <ClInclude Include="src\screenshot\longshot.h" />
+    <ClInclude Include="src\screenshot\longshot_stitch.h" />
     <ClInclude Include="src\ui\ui_app.h" />
     <ClInclude Include="src\ui\ui_theme.h" />
     <ClInclude Include="src\ui\ui_widgets.h" />
@@ -264,6 +266,8 @@
     <ClCompile Include="src\screenshot\screenshot.cpp" />
     <ClCompile Include="src\screenshot\snipping.cpp" />
     <ClCompile Include="src\screenshot\annotate.cpp" />
+    <ClCompile Include="src\screenshot\longshot.cpp" />
+    <ClCompile Include="src\screenshot\longshot_stitch.cpp" />
     <ClCompile Include="src\ui\ui_app.cpp" />
     <ClCompile Include="src\ui\ui_theme.cpp" />
     <ClCompile Include="src\ui\ui_widgets.cpp" />

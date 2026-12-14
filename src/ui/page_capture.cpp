@@ -81,6 +81,22 @@ void DrawCapturePage(const UiContext& ctx)
     else
         HintTextColored("尚未捕获到画面，无法截图，请等预览出现后再试", Pal::Warning());
 
+    // 长截屏：与「截屏」共用同一套框选，区别是确认选区后自动滚动拼接成长图。
+    // 单独一个入口而不是让用户在操作栏里找——滚动截图是常用功能，藏进操作栏
+    // 用户根本发现不了
+    ImGui::Dummy(ImVec2(0.0f, Space::Sm));
+    char hkLong[48] = {};
+    strncpy_s(hkLong, WideToUtf8Str(ctx.hotkeyLongShot).c_str(), _TRUNCATE);
+    if (SecondaryButton("longshot", "长截屏（滚动截取整个页面）",
+                        ImVec2(availW, Control::ButtonLg), hkLong) && hasFrame)
+    {
+        st.wantLongShot = true;
+    }
+    if (hasFrame)
+        HintText("框好区域后自动滚动拼接；若页面不吃模拟滚轮，会提示你手动滚动");
+    else
+        HintTextColored("需要先捕获到画面", Pal::Warning());
+
     SectionDivider();
     SectionTitle("输出");
 
@@ -114,6 +130,22 @@ void DrawCapturePage(const UiContext& ctx)
     HintText("截图后一律先显示快捷操作栏：复制只进剪贴板、不落盘；保存直接存到上面的目录；另存为可自己选路径");
     if (cfg.shotAutoCopy)
         HintText("点「保存」或「另存为」写盘成功后，会自动把图片复制到剪贴板");
+
+    // ---- 长截屏：静止区（不随滚动变化的部分）怎么填 ----
+    // 滚动截图里页头/页脚/侧栏这些列不会跟着内容走，拼接时留下的空白必须
+    // 按某种规则填掉，否则每拼一屏就会重复一次页脚
+    ImGui::Dummy(ImVec2(0.0f, Space::Xs));
+    static const char* const kLongFillItems[] = {
+        "边缘延展（推荐，最不突兀）",
+        "纯色（取该列主色）",
+        "留白（填白色）",
+    };
+    if (ComboRow("longshot_fill", "长截屏静止区", labelW, kLongFillItems,
+                 (int)LongShotFillCount, &cfg.longShotFill))
+    {
+        SaveSettings(cfg);
+    }
+    HintText("页头/页脚/侧栏这类不随滚动变化的区域，在长图里按此方式填充");
 
     ImGui::EndChild();
     PopCardStyle();

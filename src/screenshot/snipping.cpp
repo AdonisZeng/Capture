@@ -9,6 +9,7 @@
 #define NOMINMAX
 #include "snipping.h"
 #include "screenshot/annotate.h"
+#include "screenshot/longshot.h"
 #include "core/log.h"
 #include <windowsx.h>
 #include <imm.h>
@@ -32,25 +33,11 @@ constexpr int   kBorderPx    = 2;
 constexpr int   kLabelPadX   = 8;
 constexpr int   kLabelPadY   = 5;
 constexpr int   kFontPx      = 14;
-constexpr int   kHintTop     = 28;
 
 const wchar_t   kSnipClass[] = L"CaptureSnipClass";
-// 启用窗口识别时：单击截高亮窗口，拖拽才是框选
-const wchar_t   kHintText[]  = L"移动鼠标选中窗口 · 单击截取窗口 · Ctrl+单击截整屏 · 按住左键拖出区域 · 方向键微调(Shift=10px) · 回车确认 · Esc 取消";
-// 区域录制等不启用窗口识别的场景保持原行为：单击截全屏
-const wchar_t   kHintTextLegacy[] = L"按住左键拖出区域 · 单击截全屏 · 方向键微调(Shift=10px) · 回车确认 · Esc 取消";
-// 选区确认、快捷操作栏出现后：遮罩仍覆盖全屏，必须给出明确出口与键位，
-// 否则用户容易以为程序卡住（此时上一条操作说明已被选区内容覆盖）
-const wchar_t   kHintTextConfirm[] = L"拖四角/四边调整大小 · 拖选区内部移动 · 方向键微调(Shift=10px) · 选择下方操作：复制 / 保存 / 另存为 / 标注 / 文字识别 / 分享 · 回车 = 复制 · Esc = 取消";
-// 区域录制（无操作栏）确认态：唯一的出口是回车/双击，必须写清楚
-const wchar_t   kHintTextAdjust[] = L"拖四角/四边调整大小 · 拖选区内部移动 · 方向键微调(Shift=10px) · 回车或双击选区内部确认 · Esc 取消";
-// 打码模式：此时 Esc / 右键只取消打码（不结束整次截图），键位与普通操作栏不同，
-// 必须换一套文案，否则用户会以为按 Esc 整张截图就没了
-const wchar_t   kHintTextMosaic[] = L"打码模式：在选区内按住左键拖出矩形，松手即打码（可连续多块）· 完成 = 保留结果 · 撤销 = 撤回最近一块 · 取消 / Esc / 右键 = 丢弃本次全部打码 · 回车 = 完成";
-// 选区锁定态（标注 / 打码之后）：编辑结果与当前选区尺寸绑定，再拖选区就会错位。
-// 必须明确告诉用户「已经不能再改」，否则拖动无效只会被当成程序卡住；
-// 同时给出解锁出口（U 键），解锁会丢弃编辑结果，属于用户显式选择
-const wchar_t   kHintTextLocked[] = L"选区已锁定（标注 / 打码结果与当前选区绑定）· 按 U 键解锁后可重新调整（会丢弃编辑）· 选择下方操作：复制 / 保存 / 另存为 / 标注 / 文字识别 / 分享 · 回车 = 复制 · Esc = 取消";
+
+// 顶部操作提示已全部移除：整块遮罩上只保留选区/窗口的尺寸标签与操作栏，
+// 提示条横在画面顶部会挡住用户真正想截的内容。键位说明改在设置页与 README 里
 
 // Esc 兜底轮询定时器：遮罩失焦后 WM_KEYDOWN 收不到 Esc，靠它保证任何焦点状态下都能取消
 constexpr UINT_PTR kEscTimerId = 1;
@@ -153,6 +140,19 @@ struct SnipCtx
     // annotated = true 时调用方应使用 edited 而不是原始裁剪图
     bool pendingAnnotate = false;
     bool annotated = false;
+    // 长截屏：点「长截屏」后隐藏遮罩、跑长截屏引擎（内部自建进度窗与捕获会话），
+    // 完成后把拼出的长图放进 edited 并重新显示操作栏，让用户继续选复制/保存/另存为。
+    // 长图高度与选区不同，绝不能写回帧缓冲，只能走 edited 这条输出路径
+    bool pendingLongShot = false;
+    bool longShotDone    = false;   // 本次框选里是否已做过长截屏（供提示/日志）
+    HWND longShotTarget  = nullptr; // 单击选窗口时记下的目标窗口
+    ID3D11Device* device = nullptr; // 共享 D3D11 设备（长截屏要重开捕获会话）
+    int  longShotFill    = 0;       // 长截屏静止区填充方式（settings.h 的 LongShotFill）
+    // 热键入口：选区一确认就直接跑长截屏，不必再点操作栏按钮
+    bool autoLongShot    = false;
+    // 长截屏期间停/恢复调用方的预览捕获（同一显示器不能有两个 WGC 会话）
+    std::function<void()> suspendPreview;
+    std::function<void()> resumePreview;
     ImageBGRA edited;
     RECT annotFrameRect{};           // 标注结果烧进帧缓冲时占据的帧像素矩形
     const ImageBGRA* srcFrame = nullptr;  // 原始帧（未标注版），改动选区时用来还原像素
@@ -163,7 +163,8 @@ struct SnipCtx
     struct BarLayout
     {
         RECT panel{};
-        RECT copy{}, save{}, saveAs{}, mosaic{}, annotate{}, ocr{}, share{}, pin{}, close{};
+        RECT copy{}, save{}, saveAs{}, mosaic{}, annotate{}, ocr{}, share{}, pin{},
+             longShot{}, close{};
         RECT sharePanel{};
         RECT wechat{}, qq{};
         bool valid = false;
@@ -685,6 +686,7 @@ enum BarHit
     BarOcr,
     BarShare,
     BarPin,        // 贴图：把选区做成置顶小窗
+    BarLongShot,   // 长截屏：滚动截取选区并拼成长图
     BarClose,
     // 打码模式小工具栏的按钮：与操作栏共用 HitBarHover，但矩形来自 c.mosaicBar
     BarMosaicDone,
@@ -729,7 +731,7 @@ void LayoutActionBar(SnipCtx& c)
         return w < minW ? minW : w;
     };
 
-    // 九个按钮的宽度（含「打码」「贴图」）：顺序即绘制/命中顺序
+    // 十个按钮的宽度（含「打码」「贴图」「长截屏」）：顺序即绘制/命中顺序
     const int wCopy   = btnW(L"复制",     BarScale(c, 56));
     const int wSave   = btnW(L"保存",     BarScale(c, 56));
     const int wSaveAs = btnW(L"另存为",   BarScale(c, 68));
@@ -738,12 +740,13 @@ void LayoutActionBar(SnipCtx& c)
     const int wOcr    = btnW(L"文字识别", BarScale(c, 84));
     const int wShare  = btnW(L"分享",     BarScale(c, 56));
     const int wPin    = btnW(L"贴图",     BarScale(c, 56));
+    const int wLong   = btnW(L"长截屏",   BarScale(c, 68));
     const int wClose  = btnW(L"×",        BarScale(c, 36));
-    // 一行 9 个按钮：宽度必须把新增的两个也算进去，否则面板比按钮窄，
+    // 一行 10 个按钮：宽度必须把新增的也算进去，否则面板比按钮窄，
     // 靠右钳位后最后一个按钮会顶出面板、点到面板外
     const int barW    = pad * 2 + wCopy + gap + wSave + gap + wSaveAs + gap +
                         wMosaic + gap + wAnnot + gap + wOcr + gap + wShare + gap +
-                        wPin + gap + wClose;
+                        wPin + gap + wLong + gap + wClose;
     const int barH   = pad * 2 + btnH;
 
     // 锚点：拖拽/窗口选区用选区本身；整屏截图用有底图的矩形
@@ -775,6 +778,7 @@ void LayoutActionBar(SnipCtx& c)
     c.bar.ocr      = RECT{ bx, y + pad, bx + wOcr,  y + pad + btnH }; bx += wOcr + gap;
     c.bar.share    = RECT{ bx, y + pad, bx + wShare, y + pad + btnH }; bx += wShare + gap;
     c.bar.pin      = RECT{ bx, y + pad, bx + wPin,  y + pad + btnH }; bx += wPin + gap;
+    c.bar.longShot = RECT{ bx, y + pad, bx + wLong, y + pad + btnH }; bx += wLong + gap;
     c.bar.close    = RECT{ bx, y + pad, bx + wClose, y + pad + btnH };
 
     // “分享”子菜单：展开时与分享按钮左对齐，下方放不下就翻到上方
@@ -841,6 +845,7 @@ void DrawActionBar(SnipCtx& c, HDC dc)
     DrawBarButton(c, dc, c.bar.ocr,      L"文字识别", c.barHover == BarOcr);
     DrawBarButton(c, dc, c.bar.share,    L"分享",     c.barHover == BarShare || c.shareOpen);
     DrawBarButton(c, dc, c.bar.pin,      L"贴图",     c.barHover == BarPin);
+    DrawBarButton(c, dc, c.bar.longShot, L"长截屏",   c.barHover == BarLongShot);
     DrawBarButton(c, dc, c.bar.close,    L"×",        c.barHover == BarClose);
 
     if (c.shareOpen)
@@ -863,6 +868,7 @@ int HitActionBar(const SnipCtx& c, POINT pt)
     if (PtInRect(&c.bar.ocr, pt))      return BarOcr;
     if (PtInRect(&c.bar.share, pt))    return BarShare;
     if (PtInRect(&c.bar.pin, pt))      return BarPin;
+    if (PtInRect(&c.bar.longShot, pt)) return BarLongShot;
     if (PtInRect(&c.bar.close, pt))    return BarClose;
     if (c.shareOpen)
     {
@@ -1358,6 +1364,13 @@ void FinishSelection(SnipCtx& c)
         c.barHover  = BarNone;
         c.hoverGrip = Grip::None;
         Compose(c);
+        // 热键入口：松手即进长截屏（省去再点一次操作栏按钮）。
+        // 置位后由模态循环顶部的 pendingLongShot 分支接管
+        if (c.autoLongShot)
+        {
+            c.autoLongShot = false;   // 只自动跑一次，回来后可手动再点
+            c.pendingLongShot = true;
+        }
     }
     else
     {
@@ -1421,6 +1434,11 @@ void HandleBarClick(SnipCtx& c, int hit)
         // 贴图：把选区做成置顶小窗（由调用方实现），与复制/保存同样走 c.action
         c.action = SnipAction::Pin;
         c.done   = true;
+        break;
+    case BarLongShot:
+        // 不立即结束：先隐藏遮罩跑长截屏引擎，完成后回来重新显示操作栏，
+        // 让用户接着选复制/保存/另存为（与「标注」同一套流程）
+        c.pendingLongShot = true;
         break;
     case BarMosaicDone:
         ExitMosaicMode(c, true);
@@ -1557,26 +1575,10 @@ void Compose(SnipCtx& c)
             DrawTextBox(dc, c.hFont, text, h.left, ly, c);
         }
 
-        // 尚未框选：顶部给出操作说明，避免用户面对全屏遮罩不知所措。
-        // 提示画在有底图区域的顶部，多屏时才不会飘到没画面那一侧
-        DrawTextBox(dc, c.hFont, c.pickWindow ? kHintText : kHintTextLegacy,
-                    0, c.monY + kHintTop * c.dpi / 96, c, true);
+        // 尚未框选：这里刻意不再画顶部操作说明 —— 提示条会横在画面顶部挡住内容，
+        // 而遮罩本身的高亮窗口 + 尺寸标签已经说明了「可以单击截这个窗口」。
+        // 键位说明统一放在设置页的热键表与 README 里
     }
-
-    // 选区确认后顶部操作说明不再走上面的 else 分支（hasSel = true），
-    // 而操作栏只有按钮文字；补一条与当前键位对应的提示，避免用户卡在模态遮罩里
-    if (c.mosaicMode)
-        DrawTextBox(dc, c.hFont, kHintTextMosaic,
-                    0, c.monY + kHintTop * c.dpi / 96, c, true);
-    else if (c.confirmed && c.lockSelection)
-        DrawTextBox(dc, c.hFont, kHintTextLocked,
-                    0, c.monY + kHintTop * c.dpi / 96, c, true);
-    else if (c.confirmed && c.actionBar)
-        DrawTextBox(dc, c.hFont, kHintTextConfirm,
-                    0, c.monY + kHintTop * c.dpi / 96, c, true);
-    else if (c.confirmed)
-        DrawTextBox(dc, c.hFont, kHintTextAdjust,
-                    0, c.monY + kHintTop * c.dpi / 96, c, true);
 
     // 7) 打码模式的拖动预览：只画虚线框，松手才真正改像素（拖动中不碰帧缓冲，
     //    否则每移动一像素就要像素化一次，大选区会明显卡顿）
@@ -1767,6 +1769,8 @@ LRESULT CALLBACK SnipProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam)
             Compose(*c);
         c->clickHadHover = c->hasHover;
         c->clickRect     = c->hover;
+        // 记下按下瞬间命中的窗口：长截屏要据此判断滚动目标（也便于日志排查）
+        c->longShotTarget = c->hasHover ? c->hoverHwnd : nullptr;
         return 0;
 
     case WM_MOUSEMOVE:
@@ -2200,7 +2204,9 @@ void ReleaseGdi(SnipCtx& c)
 // ---------------------------------------------------------------------------
 bool RunSnipping(HINSTANCE hinst, const ImageBGRA& frame, SnipSelection& out,
                  bool windowPick, bool actionBar, AnnotateStyle* annotStyle,
-                 const RECT* srcRect)
+                 const RECT* srcRect, ID3D11Device* device, int longShotFill,
+                 bool autoLongShot, std::function<void()> suspendPreview,
+                 std::function<void()> resumePreview)
 {
     out = SnipSelection{};
     // 没有传标注样式时用一个临时对象：样式只用于预选工具/颜色/线宽，
@@ -2393,6 +2399,11 @@ bool RunSnipping(HINSTANCE hinst, const ImageBGRA& frame, SnipSelection& out,
     c.actionBar  = actionBar;
     c.annotStyle = annotStyle;
     c.srcFrame   = srcFramePtr;
+    c.device     = device;
+    c.longShotFill = longShotFill;
+    c.autoLongShot = autoLongShot;
+    c.suspendPreview = std::move(suspendPreview);
+    c.resumePreview  = std::move(resumePreview);
     // 主显示器矩形换算到窗口坐标系（区域录制返回时换算回原帧坐标要用）
     c.primRect    = RECT{ mon.left - vx, mon.top - vy,
                           mon.right - vx, mon.bottom - vy };
@@ -2549,6 +2560,98 @@ bool RunSnipping(HINSTANCE hinst, const ImageBGRA& frame, SnipSelection& out,
             Compose(c);
         }
 
+        // 点「长截屏」后进长截屏引擎：遮罩隐藏（否则长图里会拍进压暗层），
+        // 引擎自己开捕获会话并逐屏滚动取帧。结果尺寸与选区不同，只能放 edited
+        if (c.pendingLongShot)
+        {
+            c.pendingLongShot = false;
+            ShowWindow(hwnd, SW_HIDE);
+            // 进长截屏前解除 Esc 兜底：引擎自己也用 Esc 取消，那一下不该被
+            // 遮罩的定时器重复处理（回来后会重新武装）
+            c.escArmed = false;
+
+            // 选区在虚拟屏坐标系里的矩形（= 遮罩客户区坐标 + 窗口原点）。
+            // 引擎要拿它去开「选区所在显示器」的捕获会话并裁剪
+            RECT selScreen{};
+            if (c.full)
+            {
+                selScreen = RECT{ c.originX + c.monX, c.originY + c.monY,
+                                  c.originX + c.monX + c.monW,
+                                  c.originY + c.monY + c.monH };
+            }
+            else
+            {
+                selScreen = RECT{ c.originX + c.sel.left, c.originY + c.sel.top,
+                                  c.originX + c.sel.right, c.originY + c.sel.bottom };
+            }
+
+            if (!c.device)
+            {
+                LOG_ERR(L"长截屏: 未提供 D3D 设备，无法启动");
+                MessageBoxW(hwnd, L"长截屏不可用：缺少图形设备。", L"长截屏",
+                            MB_OK | MB_ICONWARNING);
+            }
+            else
+            {
+                // 首屏：从冻结帧裁（引擎拿到捕获首帧前先用它兜底，也保证
+                // 结果图第一屏与用户框选时看到的完全一致）
+                ImageBGRA firstView;
+                if (c.srcFrame)
+                {
+                    const RECT fr = c.full ? RECT{ c.monX, c.monY,
+                                                   c.monX + c.monW, c.monY + c.monH }
+                                           : FrameRectOf(c);
+                    if (!CropImage(*c.srcFrame, fr, firstView))
+                        LOG_WARN(L"长截屏: 首屏裁剪失败，将由捕获首帧代替");
+                }
+
+                LongShotOptions opt;
+                opt.fillMode    = c.longShotFill;
+                opt.interactive = true;
+
+                // 同一台显示器不能有两个 WGC 会话：先让调用方停掉预览，
+                // 跑完（无论成败）必须恢复，否则主界面预览就再也不动了
+                if (c.suspendPreview)
+                    c.suspendPreview();
+
+                ImageBGRA shot;
+                std::wstring lsErr;
+                const bool okLs = RunLongShot(hinst, c.device, firstView, selScreen,
+                                              opt, shot, lsErr);
+
+                if (c.resumePreview)
+                    c.resumePreview();
+
+                if (okLs && shot.Valid())
+                {
+                    c.edited      = std::move(shot);
+                    c.annotated   = true;   // 调用方据此直接用 edited
+                    c.longShotDone = true;
+                    // 长图高度与选区不同，绝不能写回帧缓冲（尺寸对不上），
+                    // 也不能解锁选区——它已与结果图无关，锁住避免误拖
+                    c.lockSelection = true;
+                    LOG_INFO(L"长截屏: 结果 %ux%u", c.edited.w, c.edited.h);
+                    if (!lsErr.empty())
+                        MessageBoxW(hwnd, lsErr.c_str(), L"长截屏", MB_OK | MB_ICONINFORMATION);
+                }
+                else
+                {
+                    LOG_INFO(L"长截屏: 未生成结果 (%ls)",
+                             lsErr.empty() ? L"用户取消" : lsErr.c_str());
+                    if (!lsErr.empty())
+                        MessageBoxW(hwnd, lsErr.c_str(), L"长截屏", MB_OK | MB_ICONWARNING);
+                }
+            }
+
+            c.hasHover  = false;
+            c.shareOpen = false;
+            c.barHover  = BarNone;
+            ShowWindow(hwnd, SW_SHOW);
+            SetForegroundWindow(hwnd);
+            SetFocus(hwnd);
+            Compose(c);
+        }
+
         if (PeekMessageW(&msg, nullptr, 0, 0, PM_REMOVE))
         {
             if (msg.message == WM_QUIT)
@@ -2589,6 +2692,7 @@ bool RunSnipping(HINSTANCE hinst, const ImageBGRA& frame, SnipSelection& out,
     out.fullScreen = c.full;
     out.action = c.action;
     out.annotated = c.annotated;
+    out.targetWnd = c.longShotTarget;
     if (c.annotated)
         out.edited = std::move(c.edited);
 
@@ -2599,6 +2703,12 @@ bool RunSnipping(HINSTANCE hinst, const ImageBGRA& frame, SnipSelection& out,
     const RECT selRect = c.full ? RECT{ c.monX, c.monY, c.monX + c.monW, c.monY + c.monH }
                                 : FrameRectOf(c);
     const bool fromVirtual = (c.frameW != c.primFrameW || c.frameH != c.primFrameH);
+
+    // 选区在虚拟屏坐标系里的矩形：长截屏要拿它去重开捕获会话并裁剪，
+    // 而 px 只是「相对帧左上角」的偏移，换算不出屏幕位置。
+    // 底图坐标 + 遮罩原点 = 屏幕坐标（单屏时底图原点就是主显示器原点）
+    out.screenPx = RECT{ c.originX + selRect.left,  c.originY + selRect.top,
+                         c.originX + selRect.right, c.originY + selRect.bottom };
 
     if (!actionBar)
     {

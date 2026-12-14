@@ -59,6 +59,7 @@
 #include "audio/audio.h"
 #include "audio/mixer.h"
 #include "screenshot/screenshot.h"
+#include "screenshot/longshot.h"
 
 using Microsoft::WRL::ComPtr;
 
@@ -419,14 +420,16 @@ std::wstring NormalizeSource(const std::wstring& s)
 
 int ValidateOptions(const CliOptions& o, std::wstring& err)
 {
-    if (o.record && o.shot)
+    // 三个动作三选一：同时给两个说明调用方意图不明确，直接拒绝
+    const int modes = (o.record ? 1 : 0) + (o.shot ? 1 : 0) + (o.longShot ? 1 : 0);
+    if (modes > 1)
     {
-        err = L"--record 与 --shot 不能同时使用";
+        err = L"--record / --shot / --longshot 只能选一个";
         return CliExitUsage;
     }
-    if (!o.record && !o.shot)
+    if (modes == 0)
     {
-        err = L"缺少 --record 或 --shot";
+        err = L"缺少 --record / --shot / --longshot";
         return CliExitUsage;
     }
 
@@ -897,6 +900,140 @@ int RunShot(const CliOptions& o, const Settings& cfg)
 }
 
 // ---------------------------------------------------------------------------
+// --longshot
+// ---------------------------------------------------------------------------
+// 与 --shot 共用「建设备 → 定来源 → 开捕获 → 取首帧 → 裁剪」的前半段，
+// 区别是把首帧交给长截屏引擎，由它自己重开捕获会话逐屏滚动拼接。
+//
+// 注意：同一台显示器不允许两个 WGC 会话同时拍（后开的那个会拿不到帧），
+// 故这里取完首帧就 Stop，把屏幕让给引擎。
+int RunLongShotCli(const CliOptions& o, const Settings& cfg)
+{
+    OutTarget t;
+    std::wstring err;
+    if (!ResolveOutput(o, cfg, false, t, err))
+    {
+        Err(err);
+        return CliExitUsage;
+    }
+    std::wstring dir, file;
+    SplitPath(t.path, dir, file);
+    if (!EnsureDir(dir))
+    {
+        Err(L"输出目录不可用且无法创建: " + dir);
+        return CliExitSave;
+    }
+
+    ComPtr<ID3D11Device> dev;
+    ComPtr<ID3D11DeviceContext> ctx;
+    if (!CreateDevice(dev, ctx, err))
+    {
+        Err(err);
+        return CliExitInit;
+    }
+
+    SourceTarget src;
+    if (!ResolveSource(o, src, err))
+    {
+        Err(err);
+        return CliExitCapture;
+    }
+    Note(L"长截屏来源: " + src.desc);
+    if (!StartCapture(src, dev.Get(), cfg.includeCursor, err))
+    {
+        Err(err);
+        return CliExitCapture;
+    }
+    if (!WaitFirstFrame(5000))
+    {
+        Err(L"5 秒内没有收到任何画面（WGC 捕获未产生帧）");
+        g_cap.Stop();
+        return CliExitCapture;
+    }
+
+    ImageBGRA frame;
+    if (!GrabLatestFrame(g_cap, frame))
+    {
+        Err(L"取帧失败（无法把 GPU 纹理读回 CPU）");
+        g_cap.Stop();
+        return CliExitCapture;
+    }
+
+    // 长截屏要按「屏幕坐标」重新开捕获会话并裁剪，故必须先拿到来源矩形
+    RECT srcScreen{};
+    if (!g_cap.SourceRect(srcScreen) || srcScreen.right <= srcScreen.left ||
+        srcScreen.bottom <= srcScreen.top)
+    {
+        // 取不到时按主显示器矩形兜底（显示器来源下两者等价）
+        MONITORINFO mi{ sizeof(mi) };
+        HMONITOR hmon = MonitorFromPoint(POINT{ 0, 0 }, MONITOR_DEFAULTTOPRIMARY);
+        if (GetMonitorInfoW(hmon, &mi))
+            srcScreen = mi.rcMonitor;
+        else
+            srcScreen = RECT{ 0, 0, (LONG)frame.w, (LONG)frame.h };
+    }
+    g_cap.Stop();
+
+    if (!ClampCrop(src, frame.w, frame.h, err))
+    {
+        Err(err);
+        return CliExitUsage;
+    }
+
+    // 选区（屏幕坐标）：--region 给的是相对来源左上角的偏移，加上来源原点即可
+    RECT region = srcScreen;
+    if (src.useCrop)
+    {
+        region.left   = srcScreen.left + src.crop.left;
+        region.top    = srcScreen.top  + src.crop.top;
+        region.right  = srcScreen.left + src.crop.right;
+        region.bottom = srcScreen.top  + src.crop.bottom;
+    }
+
+    // 首屏 = 首帧里对应选区的那块（引擎拿它兜底，也保证第一屏与用户看到的一致）
+    ImageBGRA firstView;
+    if (src.useCrop)
+    {
+        if (!CropImage(frame, src.crop, firstView))
+            LOG_WARN(L"长截屏: 首屏裁剪失败，将由捕获首帧代替");
+    }
+    else
+    {
+        firstView = frame;
+    }
+    frame.Clear();
+
+    LongShotOptions opt;
+    opt.fillMode    = cfg.longShotFill;
+    opt.interactive = false;   // CLI 无界面：自动滚到滚不动为止
+
+    ImageBGRA out;
+    std::wstring lsErr;
+    const bool okLs = RunLongShot(GetModuleHandleW(nullptr), dev.Get(), firstView,
+                                  region, opt, out, lsErr);
+    if (!okLs || !out.Valid())
+    {
+        Err(lsErr.empty() ? L"长截屏失败（未生成图片）" : lsErr);
+        return CliExitCapture;
+    }
+    if (!lsErr.empty())
+        Note(lsErr);   // 非致命（例如「画面没有滚动」）：仍输出单屏结果
+
+    if (!SaveImage(t.path, out, t.shotFormat))
+    {
+        Err(L"保存图片失败: " + t.path);
+        return CliExitSave;
+    }
+
+    wchar_t stats[256] = {};
+    swprintf_s(stats, L"已保存 %ux%u %s 长截屏", out.w, out.h,
+               Utf8ToWide(ShotFormatShortName(t.shotFormat)).c_str());
+    Note(stats);
+    Out(t.path);   // stdout 只给结果路径
+    return CliExitOk;
+}
+
+// ---------------------------------------------------------------------------
 // --record
 // ---------------------------------------------------------------------------
 int RunRecord(const CliOptions& o, const Settings& cfg)
@@ -1167,6 +1304,7 @@ void CliPrintUsage()
         L"用法:",
         L"  Capture.exe --record [选项]      录制到 MP4",
         L"  Capture.exe --shot   [选项]      抓取一帧保存为图片",
+        L"  Capture.exe --longshot [选项]    长截屏：自动滚动并拼接成一整张长图",
         L"",
         L"通用选项:",
         L"  --out <路径>         输出文件；缺省按 settings.json 的目录/模板自动命名",
@@ -1206,13 +1344,13 @@ bool CliParse(int argc, wchar_t** argv, CliOptions& o)
             args.emplace_back(argv[i]);
     }
 
-    // 第一遍：是否命令行模式。只看 --record / --shot（忽略 --name=value 形式的值部分）
+    // 第一遍：是否命令行模式。只看动作参数（忽略 --name=value 形式的值部分）
     bool cli = false;
     for (const std::wstring& a : args)
     {
         const size_t eq = a.find(L'=');
         const std::wstring name = (eq == std::wstring::npos) ? a : a.substr(0, eq);
-        if (name == L"--record" || name == L"--shot")
+        if (name == L"--record" || name == L"--shot" || name == L"--longshot")
             cli = true;
     }
     if (!cli)
@@ -1257,6 +1395,10 @@ bool CliParse(int argc, wchar_t** argv, CliOptions& o)
         else if (a == L"--shot")
         {
             o.shot = true;
+        }
+        else if (a == L"--longshot")
+        {
+            o.longShot = true;
         }
         else if (a == L"--out")
         {
@@ -1386,6 +1528,11 @@ int CliRun(const CliOptions& o)
         if (o.durationSec > 0) Note(L"提示: --shot 忽略 --duration");
         if (o.systemAudio || o.mic) Note(L"提示: --shot 忽略 --system-audio / --mic");
     }
+    if (o.longShot)
+    {
+        if (o.durationSec > 0) Note(L"提示: --longshot 忽略 --duration");
+        if (o.systemAudio || o.mic) Note(L"提示: --longshot 忽略 --system-audio / --mic");
+    }
 
     int rc = CliExitOk;
     {
@@ -1398,7 +1545,8 @@ int CliRun(const CliOptions& o)
                     cfg.fps, cfg.bitrateMbps, cfg.recResolution, cfg.videoCodec,
                     cfg.hwEncode ? 1 : 0, cfg.withSystemAudio ? 1 : 0,
                     cfg.withMic ? 1 : 0);
-        rc = o.shot ? RunShot(o, cfg) : RunRecord(o, cfg);
+        rc = o.longShot ? RunLongShotCli(o, cfg)
+                        : (o.shot ? RunShot(o, cfg) : RunRecord(o, cfg));
     }
 
     CliLogWrite(L"CLI 退出码: %d", rc);

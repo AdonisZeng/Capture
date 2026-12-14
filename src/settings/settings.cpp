@@ -198,10 +198,42 @@ void ClampInt(int& v, int lo, int hi, int fallback)
 {
     if (v < lo || v > hi) v = fallback;
 }
+
+// 快捷键默认值的代际迁移（一次性，靠 hotkeyScheme 记版本）。
+// 老版本的默认组合是 Ctrl+Alt+S/R/C/P/A，与大量 IDE、输入法、显卡驱动工具冲突，
+// 现统一改成 Ctrl+Shift+同字母。用户在设置页手工改过的组合（不等于旧默认值）
+// 一律保留 —— 只把「还是旧默认值」的那几项搬过去，否则升级会把用户的自定义抹掉。
+// 迁移只做一次：如果每次加载都跑，用户特意把某项改回 Ctrl+Alt+S 也会在下次启动
+// 被强行搬走，等于设置页改不动
+constexpr int kHotkeySchemeCurrent = 2;
+
+void MigrateHotkeyLegacy(std::wstring& hk, const wchar_t* oldDefault,
+                         const wchar_t* newDefault)
+{
+    if (_wcsicmp(hk.c_str(), oldDefault) == 0)
+        hk = newDefault;
+}
+
+void MigrateHotkeys(Settings& s)
+{
+    if (s.hotkeyScheme >= kHotkeySchemeCurrent)
+        return;
+    MigrateHotkeyLegacy(s.hotkeyCapture, L"Ctrl+Alt+S", L"Ctrl+Shift+S");
+    MigrateHotkeyLegacy(s.hotkeyRecord,  L"Ctrl+Alt+R", L"Ctrl+Shift+R");
+    MigrateHotkeyLegacy(s.hotkeyShow,    L"Ctrl+Alt+C", L"Ctrl+Shift+C");
+    MigrateHotkeyLegacy(s.hotkeyPause,   L"Ctrl+Alt+P", L"Ctrl+Shift+P");
+    MigrateHotkeyLegacy(s.hotkeyAnnot,   L"Ctrl+Alt+A", L"Ctrl+Shift+A");
+    s.hotkeyScheme = kHotkeySchemeCurrent;
+    LOG_INFO(L"快捷键已迁移到 Ctrl+Shift 方案（原 Ctrl+Alt 默认值）");
+}
 }   // namespace
 
 void FillDefaults(Settings& s)
 {
+    // 老配置里没有 hotkeyScheme（读到的是成员默认值 0 = 未迁移），
+    // 先跑一次代际迁移再补默认值：顺序反过来的话，空字段会被填成新默认值，
+    // 迁移就永远看不出「这项原来是老默认值」
+    MigrateHotkeys(s);
     if (s.saveDir.empty())
         s.saveDir = DesktopDir();
     // shotDir 为空 = 跟随 saveDir（见 SaveSettings 的注释与 ShotOutputDir()）。
@@ -211,11 +243,12 @@ void FillDefaults(Settings& s)
         s.recordPattern = L"录制_{date}_{time}";
     if (s.shotPattern.empty())
         s.shotPattern = L"截图_{date}_{time}";
-    if (s.hotkeyCapture.empty())  s.hotkeyCapture  = L"Ctrl+Alt+S";
-    if (s.hotkeyRecord.empty())   s.hotkeyRecord   = L"Ctrl+Alt+R";
-    if (s.hotkeyShow.empty())     s.hotkeyShow     = L"Ctrl+Alt+C";
-    if (s.hotkeyPause.empty())    s.hotkeyPause    = L"Ctrl+Alt+P";
-    if (s.hotkeyAnnot.empty())    s.hotkeyAnnot    = L"Ctrl+Alt+A";
+    if (s.hotkeyCapture.empty())  s.hotkeyCapture  = L"Ctrl+Shift+S";
+    if (s.hotkeyRecord.empty())   s.hotkeyRecord   = L"Ctrl+Shift+R";
+    if (s.hotkeyShow.empty())     s.hotkeyShow     = L"Ctrl+Shift+C";
+    if (s.hotkeyPause.empty())    s.hotkeyPause    = L"Ctrl+Shift+P";
+    if (s.hotkeyAnnot.empty())    s.hotkeyAnnot    = L"Ctrl+Shift+A";
+    if (s.hotkeyLongShot.empty()) s.hotkeyLongShot = L"Ctrl+Shift+L";
     ClampInt(s.fps, 15, 120, 60);
     ClampInt(s.recResolution, 0, RecResCount - 1, RecResNative);
     ClampInt(s.bitrateMbps, 0, 200, 0);
@@ -239,6 +272,8 @@ void FillDefaults(Settings& s)
     ClampInt(s.shotAnnotTool,  0, AnnotateToolCount - 1,      0);
     ClampInt(s.shotAnnotColor, 0, AnnotateColorCount() - 1,   0);
     ClampInt(s.shotAnnotWidth, 0, AnnotateWidthCount() - 1,   1);
+    // 长截屏静止区填充方式（LongShotFill 共 3 项）
+    ClampInt(s.longShotFill, 0, LongShotFillCount - 1, LongShotFillEdge);
     // 编码格式：0=H.264 1=HEVC 2=AV1（RecVideoCodec）。本机没有该格式编码器时
     // 录制入口会回退 H.264，故这里只做取值范围钳制
     ClampInt(s.videoCodec, 0, 2, 0);
@@ -348,8 +383,9 @@ bool LoadSettings(Settings& s)
             else if (key == "hotkeyCapture") s.hotkeyCapture = wv;
             else if (key == "hotkeyRecord")  s.hotkeyRecord  = wv;
             else if (key == "hotkeyShow")    s.hotkeyShow    = wv;
-        else if (key == "hotkeyPause")   s.hotkeyPause   = wv;
+            else if (key == "hotkeyPause")   s.hotkeyPause   = wv;
             else if (key == "hotkeyAnnot")   s.hotkeyAnnot   = wv;
+            else if (key == "hotkeyLongShot") s.hotkeyLongShot = wv;
             else if (key == "sysAudioDevice") s.sysAudioDevice = wv;
             else if (key == "micDevice")     s.micDevice     = wv;
             else if (key == "captureMonitorDevice") s.captureMonitorDevice = wv;
@@ -372,6 +408,7 @@ bool LoadSettings(Settings& s)
             else if (key == "shotAnnotTool")  s.shotAnnotTool  = atoi(val.c_str());
             else if (key == "shotAnnotColor") s.shotAnnotColor = atoi(val.c_str());
             else if (key == "shotAnnotWidth") s.shotAnnotWidth = atoi(val.c_str());
+            else if (key == "longShotFill")  s.longShotFill  = atoi(val.c_str());
             else if (key == "windowW")       s.windowW      = atoi(val.c_str());
             else if (key == "windowH")       s.windowH      = atoi(val.c_str());
             else if (key == "updateLastCheck") s.updateLastCheck = _strtoi64(val.c_str(), nullptr, 10);
@@ -390,6 +427,7 @@ bool LoadSettings(Settings& s)
             else if (key == "audioOffsetMs") s.audioOffsetMs = atoi(val.c_str());
             else if (key == "liveAnnotTool") s.liveAnnotTool = atoi(val.c_str());
             else if (key == "liveAnnotColor") s.liveAnnotColor = atoi(val.c_str());
+            else if (key == "hotkeyScheme")  s.hotkeyScheme  = atoi(val.c_str());
             else if (key == "gopSec")      s.gopSec       = atoi(val.c_str());
             else if (key == "segmentMin")  s.segmentMin   = atoi(val.c_str());
             else if (key == "includeCursor") s.includeCursor= (val == "true");
@@ -411,6 +449,8 @@ bool LoadSettings(Settings& s)
         s.shotAutoCopy = oldCopyClip;
 
     FillDefaults(s);
+    // 必须在 FillDefaults 之后：先补齐空值（新默认），再把仍停留在旧默认的组合搬过来
+    MigrateHotkeys(s);
     LOG_INFO(L"配置已加载: %s (未识别键 %d)", path.c_str(), parsed);
     return true;
 }
@@ -443,6 +483,8 @@ bool SaveSettings(const Settings& s)
     fprintf(f, "  \"hotkeyShow\": \"%s\",\n",    JsonEscape(s.hotkeyShow).c_str());
     fprintf(f, "  \"hotkeyPause\": \"%s\",\n",   JsonEscape(s.hotkeyPause).c_str());
     fprintf(f, "  \"hotkeyAnnot\": \"%s\",\n",   JsonEscape(s.hotkeyAnnot).c_str());
+    fprintf(f, "  \"hotkeyLongShot\": \"%s\",\n", JsonEscape(s.hotkeyLongShot).c_str());
+    fprintf(f, "  \"hotkeyScheme\": %d,\n",     s.hotkeyScheme);
     fprintf(f, "  \"sysAudioDevice\": \"%s\",\n", JsonEscape(s.sysAudioDevice).c_str());
     fprintf(f, "  \"micDevice\": \"%s\",\n",    JsonEscape(s.micDevice).c_str());
     fprintf(f, "  \"captureMonitorDevice\": \"%s\",\n", JsonEscape(s.captureMonitorDevice).c_str());
@@ -476,6 +518,7 @@ bool SaveSettings(const Settings& s)
     fprintf(f, "  \"shotAnnotTool\": %d,\n",    s.shotAnnotTool);
     fprintf(f, "  \"shotAnnotColor\": %d,\n",   s.shotAnnotColor);
     fprintf(f, "  \"shotAnnotWidth\": %d,\n",   s.shotAnnotWidth);
+    fprintf(f, "  \"longShotFill\": %d,\n",     s.longShotFill);
     fprintf(f, "  \"lastPage\": %d,\n",         s.lastPage);
     fprintf(f, "  \"autoStart\": %s,\n",        s.autoStart ? "true" : "false");
     fprintf(f, "  \"darkMode\": %s,\n",         s.darkMode ? "true" : "false");

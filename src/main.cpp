@@ -109,6 +109,13 @@ static ShotPhase g_shotPhase = ShotPhase::None;
 static ULONGLONG g_shotHideTick = 0;       // 隐藏主窗口的时刻
 static long long g_shotFrameMark = 0;      // 隐藏时的帧计数，用于判断新帧是否到达
 static bool      g_shotRestoreWin = false; // 框选结束后是否需要恢复主窗口
+// 本次截图是否为「长截屏」入口（热键/按钮）。长截屏仍需框选选区域，
+// 区别只在框选里预先选中「长截屏」动作，省去用户再点一次操作栏按钮
+static bool      g_shotLongShot = false;
+// 「上次截图」缩略图的最长边上限。D3D11 纹理单边上限 16384，而长截屏结果
+// 很容易超过它（一张 800×30000 的长图），必须先降采样再建 SRV。
+// 取 4096：界面预览最大也就几百像素，4096 足够清晰且 VRAM 占用可控
+constexpr UINT   kShotThumbMaxDim = 4096;
 
 // 异步保存：Finalize 阻塞数秒，扔到工作线程，主循环轮询完成
 static std::thread     g_saveThread;
@@ -383,7 +390,9 @@ static void UpdatePreview()
 // ---------------------------------------------------------------------------
 // 截屏
 // ---------------------------------------------------------------------------
-static void DoShot();   // 定义在下方；托盘场景下 BeginShot 会直接调用
+static void DoShot(bool longShot = false);   // 定义在下方；托盘场景下 BeginShot 会直接调用
+// 预览捕获启动（定义在 DoShot 之后）：长截屏要独占显示器，跑完靠它恢复预览
+static bool StartPreviewCapture(std::wstring& err);
 
 // 框选结束后恢复主窗口：只有截图前确实可见（非最小化到托盘）才需要恢复
 static void RestoreWindowAfterShot()
@@ -409,7 +418,11 @@ static void BeginShot()
     g_shotRestoreWin = IsWindowVisible(g_hwnd) && !IsIconic(g_hwnd);
     if (!g_shotRestoreWin)
     {
-        DoShot();
+        // 窗口本就隐藏（托盘）：不必等新帧，直接进框选。
+        // 长截屏请求在这里一并消费，否则标志会留到下一次普通截图
+        const bool ls = g_shotLongShot;
+        g_shotLongShot = false;
+        DoShot(ls);
         return;
     }
 
@@ -666,8 +679,9 @@ static bool BeginShotSave(const ImageBGRA& img, const std::wstring& path, int fm
     return LaunchShotSaveThread();
 }
 
-// 真正执行：抓帧 -> 框选（含快捷操作栏与标注）-> 按所选动作输出
-static void DoShot()
+// 真正执行：抓帧 -> 框选（含快捷操作栏与标注/长截屏）-> 按所选动作输出
+// longShot = true 时框选一确认就直接进长截屏（热键/按钮入口），否则等用户点操作栏
+static void DoShot(bool longShot)
 {
     g_shotPhase = ShotPhase::None;
 
@@ -687,7 +701,17 @@ static void DoShot()
     RECT srcRect{};
     const bool hasSrcRect = g_cap.SourceRect(srcRect);
     const bool ok = RunSnipping(GetModuleHandleW(nullptr), img, sel, true, true, &style,
-                                hasSrcRect ? &srcRect : nullptr);
+                                hasSrcRect ? &srcRect : nullptr,
+                                g_gfx.Device(), g_cfg.longShotFill, longShot,
+                                // 长截屏要独占显示器：先停预览，跑完立刻恢复。
+                                // 停掉后主界面预览会黑着，但此时主窗口是隐藏的，
+                                // 用户看不到；恢复失败也不阻断截图结果
+                                [] { g_cap.Stop(); },
+                                [] {
+                                    std::wstring err;
+                                    if (!StartPreviewCapture(err))
+                                        LOG_WARN(L"长截屏后恢复预览捕获失败: %ls", err.c_str());
+                                });
     if (!ok)
     {
         // 取消是用户主动选择，给一次可见反馈，否则会以为程序没反应
@@ -788,8 +812,15 @@ static void DoShot()
     g_st.shotH = g_st.lastShot.h;
     g_st.shotCopied = copied;
     g_st.shotTick = GetTickCount64();
-    g_st.shotSRV = g_gfx.CreateMemorySRV(g_st.lastShot.pixels.data(),
-                                         g_st.lastShot.w, g_st.lastShot.h);
+    // 长截屏结果可达数万像素高，而 D3D11 纹理单边上限 16384，直接建 SRV 会
+    // 失败（界面上「上次截图」一片空白）。缩略图降到 4096 以内再建，
+    // g_st.lastShot 仍保留原图供「再次复制」/文字识别用
+    {
+        ImageBGRA thumb;
+        const ImageBGRA& src = MakeThumbnail(g_st.lastShot, kShotThumbMaxDim, thumb)
+                                   ? thumb : g_st.lastShot;
+        g_st.shotSRV = g_gfx.CreateMemorySRV(src.pixels.data(), src.w, src.h);
+    }
     if (!saved)
         g_st.shotPath.clear();
 
@@ -1735,7 +1766,7 @@ static void ApplyHotkeys()
 {
     g_hotkey.Apply(g_hwnd, g_cfg);
     g_ui.SetHotkeyText(g_cfg.hotkeyCapture, g_cfg.hotkeyRecord, g_cfg.hotkeyShow,
-                       g_cfg.hotkeyPause, g_cfg.hotkeyAnnot);
+                       g_cfg.hotkeyPause, g_cfg.hotkeyAnnot, g_cfg.hotkeyLongShot);
     SaveSettings(g_cfg);
 }
 
@@ -1794,8 +1825,12 @@ static bool RecoverFromDeviceLost()
         if (AppIcon::LoadBGRA(kNavIconPx, iconPx))
             g_st.appIconSRV = g_gfx.CreateMemorySRV(iconPx.data(), kNavIconPx, kNavIconPx);
         if (g_st.lastShot.w > 0 && g_st.lastShot.h > 0 && !g_st.lastShot.pixels.empty())
-            g_st.shotSRV = g_gfx.CreateMemorySRV(g_st.lastShot.pixels.data(),
-                                                 g_st.lastShot.w, g_st.lastShot.h);
+        {
+            ImageBGRA thumb;
+            const ImageBGRA& src = MakeThumbnail(g_st.lastShot, kShotThumbMaxDim, thumb)
+                                       ? thumb : g_st.lastShot;
+            g_st.shotSRV = g_gfx.CreateMemorySRV(src.pixels.data(), src.w, src.h);
+        }
     }
 
     // 7. WGC 用新设备重启（预览恢复常开，按当前画面来源）；失败不阻断程序，仅提示
@@ -1879,6 +1914,10 @@ static LRESULT WINAPI WndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam)
         {
         case HK_CAPTURE_ID:
             g_st.wantShot = true;   // 进入全屏框选（单击 = 整屏）
+            break;
+        case HK_LONGSHOT_ID:
+            // 长截屏：同样先框选选区域，确认后自动进长截屏
+            g_st.wantLongShot = true;
             break;
         case HK_RECORD_ID:
             if (g_st.saving)
@@ -2381,6 +2420,14 @@ int WINAPI wWinMain(
         if (g_st.wantShot)
         {
             g_st.wantShot = false;
+            g_st.wantLongShot = false;   // 普通截图优先，顺手清掉长截屏请求
+            g_shotLongShot = false;
+            BeginShot();
+        }
+        if (g_st.wantLongShot)
+        {
+            g_st.wantLongShot = false;
+            g_shotLongShot = true;
             BeginShot();
         }
         if (g_shotPhase == ShotPhase::WaitFrame)
@@ -2389,7 +2436,11 @@ int WINAPI wWinMain(
             // 捕获异常（显卡/权限导致帧停更）时按 400ms 超时兜底，不能一直卡住
             const ULONGLONG waited = GetTickCount64() - g_shotHideTick;
             if (g_st.frameCount.load() >= g_shotFrameMark + 2 || waited >= 400)
-                DoShot();
+            {
+                const bool ls = g_shotLongShot;
+                g_shotLongShot = false;
+                DoShot(ls);
+            }
         }
         if (g_st.wantStartRecord)
         {

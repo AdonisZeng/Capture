@@ -22,6 +22,7 @@
 // 参数表（--help 也会打印同一份）：
 //   --record             录制到 MP4
 //   --shot               抓取一帧保存为图片
+//   --longshot           长截屏：自动滚动并拼接成一整张长图（与 --shot/--record 互斥）
 //   --out <路径>         输出文件；缺省按 settings.json 的目录/模板与当前时间命名
 //   --source <来源>      monitor（默认）| window | region
 //   --title <子串>       --source window 时按标题子串找窗口（不区分大小写）
@@ -38,6 +39,7 @@ struct CliOptions
 {
     bool record = false;          // --record
     bool shot   = false;          // --shot
+    bool longShot = false;        // --longshot（滚动截图，自动拼接）
     std::wstring out;             // --out <路径>（.mp4 或 .png/.jpg…；缺省则自动按时间命名到桌面）
     std::wstring source;          // --source monitor|window|region
     std::wstring title;           // --title <窗口标题子串>（source=window 时按标题找窗口）
