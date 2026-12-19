@@ -421,6 +421,19 @@ void DrawRecordPage(const UiContext& ctx)
         }
     }
 
+    // 鼠标指针：紧挨画面来源，开始录制前一眼可见。
+    // 关闭后录屏视频与预览都不显示指针；切换会实时刷到 WGC 会话
+    ImGui::Dummy(ImVec2(0.0f, Space::Xs + 2.0f));
+    if (ToggleRow("cursor", "画面包含鼠标指针", &cfg.includeCursor))
+    {
+        SaveSettings(cfg);
+        st.wantCursorRefresh = true;
+        st.SetToast(L"鼠标指针设置已实时生效");
+    }
+    HintText(cfg.includeCursor
+                 ? "录屏视频与预览中都会显示鼠标指针"
+                 : "录屏视频与预览中都不显示鼠标指针（切换即时生效）");
+
     SectionDivider();
     // ---- 输出位置 ----
     SectionTitle("输出位置");
@@ -792,13 +805,6 @@ void DrawRecordPage(const UiContext& ctx)
         else
             encHint = "当前使用软件编码；该机器可用硬件编码器：" + WideToUtf8Str(hw);
         HintText(encHint.c_str());
-    }
-
-    if (ToggleRow("cursor", "画面包含鼠标指针", &cfg.includeCursor))
-    {
-        SaveSettings(cfg);
-        st.wantCursorRefresh = true;
-        st.SetToast(L"鼠标指针设置已实时生效");
     }
 
     // 悬浮控制条：录制中在屏幕角落显示计时与暂停/静音/停止，

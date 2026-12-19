@@ -6,6 +6,8 @@
 //   - 窗口属于已有主窗口所在线程，消息由主消息循环派发，**不自建线程、不自建消息循环**；
 //   - 不抢焦点（WS_EX_NOACTIVATE + WM_MOUSEACTIVATE 返回 MA_NOACTIVATE），
 //     不进任务栏（WS_EX_TOOLWINDOW），点击按钮后焦点仍在原来的程序上；
+//   - 必须排除出屏幕捕获（WDA_EXCLUDEFROMCAPTURE）：屏幕上看得到，但不能被
+//     WGC 录进视频，否则控制条会出现在成片里；
 //   - 必须解绑 IMM 并吞掉 WM_IME_*：本窗口不输入文字，而第三方输入法在陌生窗口
 //     取焦点时有 TSF 侧崩溃记录（见 AGENTS.md「豆包输入法致崩的缓解」）。
 //

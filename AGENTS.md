@@ -386,6 +386,15 @@ Visual Studio 装在 **D 盘**，所以 `where msbuild` / `where cl` 一律找�
 
 ## 变更记录（只记功能级变更，小修不记）
 
+- 2026-12-19 悬浮控制条排除出捕获 + 鼠标指针开关上移（v2.3.0；Release/Debug × x64/Win32
+  全量 Rebuild 通过）：
+  - **悬浮控制条被录进视频**：控制条是独立置顶分层窗口，WGC 整屏捕获会把它一起录进去。
+    创建窗口后调用 `SetWindowDisplayAffinity(hwnd, WDA_EXCLUDEFROMCAPTURE)`（Win10 2004+，
+    与长截屏进度窗同策略），屏幕可见但不进录屏/预览/截屏；旧系统调用失败仅记 WARN。
+  - **「画面包含鼠标指针」开关**：功能早已存在（`includeCursor`，经
+    `ScreenCapture::SetCursorCapture` 实时刷 WGC 会话），此前埋在录屏页「音频与画面」
+    分组底部；现移到右栏顶部「画面来源」下方并补状态提示，避免用户以为没有该开关。
+
 - 2026-12-14 长截屏（滚动截图）（Release|x64 全量 Rebuild 通过；
   拼接核心黑盒 31 项 + CLI 端到端 + 可滚动窗口 4520 行逐像素比对全过）：
   - **功能**：框选一个区域后自动逐屏滚动，把内容拼成一整张长图（网页、长聊天记录、

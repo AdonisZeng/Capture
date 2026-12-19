@@ -696,6 +696,13 @@ bool EnsureWindow()
     // 圆角/文字边缘反而更容易出问题。
     SetLayeredWindowAttributes(hwnd, 0, kAlpha, LWA_ALPHA);
 
+    // 排除出屏幕捕获：屏幕上看得到，但 WGC 录屏/截屏里不含这条控制条
+    // （Win10 2004+ 才有 WDA_EXCLUDEFROMCAPTURE，旧系统失败只记警告、不影响显示与交互）
+#ifdef WDA_EXCLUDEFROMCAPTURE
+    if (!SetWindowDisplayAffinity(hwnd, WDA_EXCLUDEFROMCAPTURE))
+        LOG_WARN(L"悬浮控制条: 排除捕获失败(err=%lu)，录制画面可能包含控制条", GetLastError());
+#endif
+
     // 本窗口不输入文字：解绑 IMM（第三方输入法在陌生窗口取焦点时 TSF 侧崩溃，
     // 见 AGENTS.md「豆包输入法致崩的缓解」），窗口过程里同时吞掉 WM_IME_*
     ImmAssociateContext(hwnd, nullptr);
