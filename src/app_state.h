@@ -85,6 +85,13 @@ struct AppState
     // 空闲时预览一次悬浮控制条（5 秒）。悬浮条只在录制中出现，用户没有录制时
     // 完全看不到它，容易以为功能没生效——录屏页的「预览」按钮置位本标记
     bool wantOverlayPreview = false;
+    // ---- 动态 GIF 导出（工作线程跑编码，toast/errPopup/历史由主循环收尾）----
+    std::atomic<bool> gifExporting { false };      // 导出进行中（UI 禁用触发按钮、显示进度）
+    std::atomic<int>  gifExportPercent { 0 };      // 导出进度 0..100（工作线程写，UI 读）
+    std::atomic<bool> gifExportCancel { false };   // 用户点取消时置 true，工作线程轮询
+    std::wstring      gifLastPath;                 // 最近成功导出的 GIF 路径（仅主线程读写）
+    bool              wantExportGifPick = false;   // 点击「选择 MP4 导出 GIF…」：主循环弹文件框
+    std::wstring      wantExportGifSrc;            // 指定源 MP4 导出：UI 填路径，主循环消费后清空
     bool wantApplyUpdate    = false;  // 更新已就绪且用户确认替换：退出主进程，
                                      // 由助手进程完成换文件（Update::Apply 已返回 true）
 

@@ -35,6 +35,7 @@ Windows 桌面录屏应用：捕获主显示器画面 + 可选的系统声音/�
 | `src/graphics/graphics.h/.cpp` | D3D11 设备 + 交换链封装（Init/Resize/BeginFrame/Present） |
 | `src/capture/capture.h/.cpp` | `ScreenCapture`：WGC 捕获封装（`StartForMonitor`/`StartForWindow` + 内部共用的 `StartWithItem`），工作线程回调输出最新帧 BGRA 纹理 + 100ns 时间戳；`EnumerateMonitors/FindMonitor/EnumerateWindows` 供画面来源选择器使用 |
 | `src/screenshot/screenshot.h/.cpp` | `GrabLatestFrame`（纹理→CPU BGRA）/ `CropImage`（按像素矩形裁剪）/ `SaveImage`（WIC，PNG·JPEG·BMP·TIFF·GIF）/ 格式表（`ShotFormatExt`·`ShotFormatLabel`·`StripImageExtension`）/ `CopyToClipboard`（CF_DIB） |
+| `src/recorder/gif_export.h/.cpp` | `ExportMp4ToGif`：纯 MF SourceReader + WIC 的 MP4→动态 GIF 转码（非 UI 线程阻塞调用，支持进度与取消，取消时不落盘）。注意截图格式表的 GIF 是静态单帧，这里是录后 MP4 转多帧动画 GIF，两者互不相关 |
 | `src/screenshot/snipping.h/.cpp` | `RunSnipping`：全屏置顶分层窗口遮罩，冻结帧上拖拽框选；可选的窗口识别（悬停高亮 + 单击截窗口），Esc/右键取消 |
 | `src/screenshot/annotate.h/.cpp` | `RunAnnotator`：标注编辑器（GDI+ 绘制）。矩形/椭圆/直线/箭头/画笔/高亮笔/文字/序号/选择，8 固定色 + 5 档线宽，**画完的图形可选中后移动/缩放/改色/删除，文字可双击重编辑**，操作列表 + 20 步撤销/重做/清空；输入裁剪后的 `ImageBGRA`，输出同尺寸标注图 |
 | `src/screenshot/longshot.h/.cpp` | `RunLongShot`：长截屏（滚动截图）引擎。自己开 WGC 会话逐屏滚动取帧、拼成长图；交互模式带进度小窗（完成 / 改为手动滚动 / 取消）；自动模式靠 `SendInput` 注入滚轮，自适应步长，滚不动或位移不可靠时切手动 |
@@ -117,6 +118,21 @@ Windows 桌面录屏应用：捕获主显示器画面 + 可选的系统声音/�
   枚举它的属性再逐个 `Write` 甚至会直接访问冲突。实测 640×400 噪声图：
   PNG 874K / JPEG 219K / BMP 1000K / TIFF 1055K / GIF 344K，JPEG 用的是编码器默认质量。
   要可控质量只能引第三方编码库（如 libjpeg-turbo / stb），当前不引入。
+- **多帧动画 GIF 编码（`recorder/gif_export.cpp`，实测验证，勿凭直觉改）**：
+  - SourceReader 必须开 `MF_SOURCE_READER_ENABLE_VIDEO_PROCESSING=TRUE`（否则只解封装吐 H.264 码流）
+    与 `MF_SOURCE_READER_DISABLE_DXVA=TRUE`（拿系统内存缓冲）；请求 RGB32 用只设 major/subtype 的
+    新 `IMFMediaType`（从压缩流类型 `CopyAllItems` 或禁硬件转换均报 `0xC00D36B4`）。
+  - **MF RGB32 的第 4 字节是保留位（常为 0），不是不透明 Alpha**：直接喂 `32bppBGRA` 给 WIC
+    会因 alpha=0 被当成全透明而写出全黑帧，必须把每个像素第 4 字节强制设为 255。
+  - RGB32 正 stride 是 bottom-up，且缓冲高度含宏块 16 对齐填充（如 360→368，垃圾行在高地址尾部）：
+    逻辑显示尺寸取首帧解码后的 `MF_MT_MINIMUM_DISPLAY_APERTURE`，只读前 `dispH` 行（顶行偏移
+    `(dispH-1)*stride`、向下步长 `-stride`）。首帧 `ReadSample` 的 `flags=0x20`（CURRENTMEDIATYPECHANGED）
+    是从压缩流切到解码类型的正常标志，不能当错误拒绝。
+  - 循环写 `GUID_MetadataFormatAPE` writer（`Application`=`VT_UI1|VT_VECTOR` 11 字节 `NETSCAPE2.0`，
+    `Data`=4 字节 `{0x03,0x01,0,0}`，带子块长度字节）`AddWriter` 到编码器的 `IWICMetadataBlockWriter`；
+    帧延迟/Disposal 用 `frame->GetMetadataQueryWriter()` 写 `/grctlext/Delay`(VT_UI2) 与 `/grctlext/Disposal`
+    (VT_UI1=1)，不走 IPropertyBag2。延迟钳 `>=2cs`（<20ms 会被浏览器强制改成 100ms），档位用
+    10fps(10cs)/12.5fps(8cs)/20fps(5cs) 以严格整除 10ms。
 - **`IPropertyBag2` 在 wincodec.h 链里是 ocidl.h 那个版本**（`Read/Write/CountProperties/
   GetPropertyInfo/LoadObject`，参数是 `PROPBAG2`+`VARIANT`），没有 `WriteValue`；
   `PROPVARIANT` 的数值成员是 `fltVal/uiVal/…`（`r4` 是 `VARIANT` 的成员名，不是 PROPVARIANT 的）。
@@ -385,6 +401,10 @@ Visual Studio 装在 **D 盘**，所以 `where msbuild` / `where cl` 一律找�
     「按 Esc 想取消选中却把整张图的标注全丢了」。
 
 ## 变更记录（只记功能级变更，小修不记）
+
+- 2026-12-28 MP4 导出动态 GIF（v2.4.0）：新增 `src/recorder/gif_export.h/.cpp`（MF SourceReader
+  解码 + WIC 多帧 GIF 编码，纯系统组件无 ffmpeg 依赖，无限循环），录屏页新增「导出 GIF 动图」
+  参数区（`gifFpsPreset`/`gifWidth`/`gifMaxSeconds`）与进度/取消 UI，最近录制支持一键「转 GIF」
 
 - 2026-12-19 悬浮控制条排除出捕获 + 鼠标指针开关上移（v2.3.0；Release/Debug × x64/Win32
   全量 Rebuild 通过）：

@@ -21,6 +21,7 @@
 #include "graphics/graphics.h"
 #include "capture/capture.h"
 #include "recorder/recorder.h"
+#include "recorder/gif_export.h"
 #include "audio/audio.h"
 #include "audio/mixer.h"
 #include "audio/audio_fx.h"
@@ -530,6 +531,229 @@ static bool PromptShotSavePath(std::wstring& path, int& format)
     }
     return true;
 }
+
+// ---------------------------------------------------------------------------
+// 动态 GIF 导出（纯 WIC + MF）：后台线程跑编码，主循环非阻塞收尾
+// 与截图异步保存同理：工作线程绝不碰 toast / errPopup（非原子字符串），只写原子进度与结果
+// ---------------------------------------------------------------------------
+namespace
+{
+
+struct GifExportJob
+{
+    std::thread       th;
+    std::atomic<bool> done { false };
+    bool              running = false;   // 仅主线程读写
+    bool              ok = false;        // 工作线程写，主线程在 done 置位并 join 后读
+    bool              cancelled = false;
+    std::wstring      src;
+    std::wstring      dst;
+    std::wstring      err;
+};
+GifExportJob g_gifJob;
+
+// 选择要导出的 MP4。与截图另存为同理：用 GetOpenFileNameW 而非 COM 的 IFileOpenDialog，
+// 后者在 MTA 主线程 Show() 可能永久挂死（见 PromptShotSavePath 注释的 AppHang 记录）
+bool PromptGifOpenPath(std::wstring& outMp4)
+{
+    std::wstring filter = L"MP4 视频 (*.mp4)";
+    filter.push_back(L'\0');
+    filter += L"*.mp4";
+    filter.push_back(L'\0');
+    filter += L"所有文件 (*.*)";
+    filter.push_back(L'\0');
+    filter += L"*.*";
+    filter.push_back(L'\0');
+    filter.push_back(L'\0');
+
+    std::vector<wchar_t> nameBuf(MAX_PATH * 2, L'\0');
+    OPENFILENAMEW ofn{};
+    ofn.lStructSize = sizeof(ofn);
+    ofn.hwndOwner   = g_hwnd;
+    ofn.lpstrFilter = filter.c_str();
+    ofn.nFilterIndex = 1;
+    ofn.lpstrFile   = nameBuf.data();
+    ofn.nMaxFile    = (DWORD)nameBuf.size();
+    ofn.lpstrDefExt = L"mp4";
+    ofn.lpstrTitle  = L"选择要导出为 GIF 的 MP4";
+    ofn.lpstrInitialDir = g_cfg.saveDir.empty() ? nullptr : g_cfg.saveDir.c_str();
+    ofn.Flags = OFN_EXPLORER | OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR;
+    if (!GetOpenFileNameW(&ofn))
+        return false;
+    outMp4.assign(nameBuf.data());
+    return !outMp4.empty();
+}
+
+// 为指定 MP4 选择 GIF 保存位置，默认预填同目录同名 .gif。用户取消返回 false
+bool PromptGifSavePath(const std::wstring& srcMp4, std::wstring& outGif)
+{
+    std::wstring base = srcMp4;
+    const size_t slash = base.find_last_of(L"\\/");
+    const size_t dirEnd = (slash == std::wstring::npos) ? 0 : slash + 1;
+    if (slash != std::wstring::npos)
+        base = base.substr(slash + 1);
+    const size_t dot = base.find_last_of(L'.');
+    if (dot != std::wstring::npos)
+        base.erase(dot);
+    if (base.empty())
+        base = L"动图";
+    base += L".gif";
+
+    std::wstring initial = (dirEnd > 0 ? srcMp4.substr(0, dirEnd) : (g_cfg.saveDir + L"\\")) + base;
+    std::vector<wchar_t> nameBuf(initial.begin(), initial.end());
+    nameBuf.resize(std::max<size_t>(nameBuf.size() + 1, MAX_PATH * 2), 0);
+
+    const wchar_t* filter = L"GIF 动图 (*.gif)\0*.gif\0所有文件 (*.*)\0*.*\0";
+    OPENFILENAMEW ofn{};
+    ofn.lStructSize = sizeof(ofn);
+    ofn.hwndOwner   = g_hwnd;
+    ofn.lpstrFilter = filter;
+    ofn.nFilterIndex = 1;
+    ofn.lpstrFile   = nameBuf.data();
+    ofn.nMaxFile    = (DWORD)nameBuf.size();
+    ofn.lpstrDefExt = L"gif";
+    ofn.lpstrTitle  = L"保存 GIF 动图";
+    ofn.Flags = OFN_EXPLORER | OFN_PATHMUSTEXIST | OFN_OVERWRITEPROMPT | OFN_NOCHANGEDIR;
+    if (!GetSaveFileNameW(&ofn))
+        return false;
+
+    outGif.assign(nameBuf.data());
+    if (outGif.empty())
+        return false;
+    if (outGif.size() < 4 || _wcsicmp(outGif.c_str() + outGif.size() - 4, L".gif") != 0)
+        outGif += L".gif";
+    return true;
+}
+
+// 主循环内调用：弹另存为确认目标路径后启动后台导出线程
+void TryStartGifExport(const std::wstring& srcPath)
+{
+    if (srcPath.empty())
+        return;
+    if (g_gifJob.running || g_st.gifExporting.load())
+    {
+        g_st.SetToast(L"已有 GIF 正在导出，请等待完成或先取消");
+        return;
+    }
+
+    std::wstring dst;
+    if (!PromptGifSavePath(srcPath, dst))
+    {
+        LOG_INFO(L"GIF 导出: 用户取消选择保存位置");
+        g_st.SetToast(L"已取消选择 GIF 保存位置");
+        return;
+    }
+
+    GifExportOptions opt;
+    opt.widthPx = g_cfg.gifWidth;
+    opt.frameDelayCs = GifFpsPresetDelayCs(g_cfg.gifFpsPreset);
+    opt.maxSeconds = g_cfg.gifMaxSeconds;
+
+    g_gifJob.src = srcPath;
+    g_gifJob.dst = dst;
+    g_gifJob.err.clear();
+    g_gifJob.ok = false;
+    g_gifJob.cancelled = false;
+    g_gifJob.done.store(false);
+    g_st.gifExportPercent.store(0);
+    g_st.gifExportCancel.store(false);
+    g_st.gifExporting.store(true);
+    g_st.SetToast(L"正在后台导出 GIF…");
+
+    try
+    {
+        g_gifJob.th = std::thread([src = g_gifJob.src, dst = g_gifJob.dst, opt]() {
+            bool cancelled = false;
+            std::wstring err;
+            const bool ok = ExportMp4ToGif(src, dst, opt,
+                                           &g_st.gifExportPercent, &g_st.gifExportCancel,
+                                           cancelled, err);
+            // 先写普通结果字段，再置 done（seq_cst 保证 happens-before），主线程 join 后读取
+            g_gifJob.ok = ok;
+            g_gifJob.cancelled = cancelled;
+            g_gifJob.err = err;
+            g_gifJob.done.store(true);
+        });
+        g_gifJob.running = true;
+        LOG_INFO(L"GIF 导出线程已启动: %s -> %s", srcPath.c_str(), dst.c_str());
+    }
+    catch (...)
+    {
+        g_st.gifExporting.store(false);
+        g_gifJob.th = std::thread();
+        g_st.SetToast(L"启动 GIF 导出失败");
+        g_st.errPopup = "无法创建 GIF 导出线程（系统资源不足）";
+        LOG_ERR(L"GIF 导出线程创建失败");
+    }
+}
+
+// 主循环每帧调用：结算已完成的导出任务，并消费 UI 的导出请求（非阻塞）
+void PollGifExport()
+{
+    if (g_gifJob.running && g_gifJob.done.load())
+    {
+        if (g_gifJob.th.joinable())
+            g_gifJob.th.join();
+        g_gifJob.running = false;
+        g_st.gifExporting.store(false);
+
+        if (g_gifJob.cancelled)
+        {
+            g_st.SetToast(L"已取消 GIF 导出（未写入文件）");
+        }
+        else if (!g_gifJob.ok)
+        {
+            g_st.errPopup = std::string("导出 GIF 失败：") + WideToUtf8Str(g_gifJob.err);
+            LOG_ERR(L"GIF 导出失败: %s", g_gifJob.err.c_str());
+        }
+        else
+        {
+            g_st.gifLastPath = g_gifJob.dst;
+            std::wstring name = g_gifJob.dst;
+            const size_t pos = name.find_last_of(L"\\/");
+            if (pos != std::wstring::npos)
+                name = name.substr(pos + 1);
+            if (g_cfg.openFolderAfterRec)
+            {
+                if (RevealInExplorer(g_gifJob.dst))
+                    g_st.SetToast(L"GIF 已导出：" + name);
+                else
+                    g_st.SetToast(L"GIF 已导出，但打开文件位置失败");
+            }
+            else
+            {
+                g_st.SetToast(L"GIF 已导出：" + name);
+            }
+            LOG_INFO(L"GIF 导出成功: %s", g_gifJob.dst.c_str());
+        }
+    }
+
+    // 消费动作请求（从「最近录制」点「转 GIF」或点「选择 MP4 导出 GIF…」）
+    std::wstring pendingSrc;
+    if (!g_st.wantExportGifSrc.empty())
+    {
+        pendingSrc = g_st.wantExportGifSrc;
+        g_st.wantExportGifSrc.clear();
+    }
+    else if (g_st.wantExportGifPick)
+    {
+        g_st.wantExportGifPick = false;
+        if (g_gifJob.running || g_st.gifExporting.load())
+        {
+            g_st.SetToast(L"已有 GIF 正在导出，请稍候");
+        }
+        else
+        {
+            std::wstring mp4;
+            if (PromptGifOpenPath(mp4))
+                pendingSrc = mp4;
+        }
+    }
+    if (!pendingSrc.empty())
+        TryStartGifExport(pendingSrc);
+}
+
+}   // namespace
 
 // ---------------------------------------------------------------------------
 // 截图异步保存
@@ -2724,6 +2948,8 @@ int WINAPI wWinMain(
         // ---- 截图异步保存收尾 ----
         // 保存线程只做编码写盘，提示/自动复制/历史都在这里回主线程处理
         PollShotSave();
+        // ---- 动态 GIF 导出收尾与请求消费 ----
+        PollGifExport();
 
         // ---- 文字识别结果 ----
         // OCR 在工作线程跑，主循环只做非阻塞轮询；结果窗已关闭时退化为 Toast/弹窗
@@ -2818,6 +3044,12 @@ int WINAPI wWinMain(
     // 截图保存线程同理：退出时若还在写盘，等它写完再拆资源
     if (g_shotSave.th.joinable())
         g_shotSave.th.join();
+    // GIF 导出线程：置取消标志让它尽快中止（不写半截文件），再 join 收尾
+    if (g_gifJob.th.joinable())
+    {
+        g_st.gifExportCancel.store(true);
+        g_gifJob.th.join();
+    }
     // 更新相关的运行态回写配置：检查时刻决定下次启动是否自动查，
     // 忽略的版本决定以后还提不提（两者都由设置页/更新流程改动）
     g_cfg.updateLastCheck = Update::LastCheckUnix();

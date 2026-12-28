@@ -62,6 +62,9 @@
     <ClInclude Include="src\recorder\recorder.h">
       <Filter>src\recorder</Filter>
     </ClInclude>
+    <ClInclude Include="src\recorder\gif_export.h">
+      <Filter>src\recorder</Filter>
+    </ClInclude>
     <ClInclude Include="imgui\imconfig.h">
       <Filter>imgui</Filter>
     </ClInclude>
@@ -210,6 +213,9 @@
       <Filter>src\audio</Filter>
     </ClCompile>
     <ClCompile Include="src\recorder\recorder.cpp">
+      <Filter>src\recorder</Filter>
+    </ClCompile>
+    <ClCompile Include="src\recorder\gif_export.cpp">
       <Filter>src\recorder</Filter>
     </ClCompile>
     <ClCompile Include="imgui\imgui.cpp">

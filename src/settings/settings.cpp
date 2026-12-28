@@ -277,6 +277,12 @@ void FillDefaults(Settings& s)
     // 编码格式：0=H.264 1=HEVC 2=AV1（RecVideoCodec）。本机没有该格式编码器时
     // 录制入口会回退 H.264，故这里只做取值范围钳制
     ClampInt(s.videoCodec, 0, 2, 0);
+    ClampInt(s.gifFpsPreset, 0, 2, 0);
+    if (s.gifWidth != 480 && s.gifWidth != 640 && s.gifWidth != 960 && s.gifWidth != 1280)
+        s.gifWidth = 640;
+    if (s.gifMaxSeconds != 0 && s.gifMaxSeconds != 10 &&
+        s.gifMaxSeconds != 30 && s.gifMaxSeconds != 60)
+        s.gifMaxSeconds = 30;
     // 音画偏移 ±200ms：正数 = 音频延后（USB 麦克风常见固定延迟）
     ClampInt(s.audioOffsetMs, -200, 200, 0);
     // 实时标注样式（LiveAnnotTool 共 5 项、调色板 8 色，与标注编辑器同源）
@@ -421,6 +427,9 @@ bool LoadSettings(Settings& s)
             else if (key == "showOverlayBar") s.showOverlayBar = (val == "true");
             else if (key == "videoCodec")    s.videoCodec    = atoi(val.c_str());
             else if (key == "fragmentedMp4") s.fragmentedMp4 = (val == "true");
+            else if (key == "gifFpsPreset")  s.gifFpsPreset  = atoi(val.c_str());
+            else if (key == "gifWidth")      s.gifWidth      = atoi(val.c_str());
+            else if (key == "gifMaxSeconds") s.gifMaxSeconds = atoi(val.c_str());
             else if (key == "micAgc")        s.micAgc        = (val == "true");
             else if (key == "micDenoise")    s.micDenoise    = (val == "true");
             else if (key == "micEchoSuppress") s.micEchoSuppress = (val == "true");
@@ -505,6 +514,9 @@ bool SaveSettings(const Settings& s)
     fprintf(f, "  \"showOverlayBar\": %s,\n", s.showOverlayBar ? "true" : "false");
     fprintf(f, "  \"videoCodec\": %d,\n",     s.videoCodec);
     fprintf(f, "  \"fragmentedMp4\": %s,\n",  s.fragmentedMp4 ? "true" : "false");
+    fprintf(f, "  \"gifFpsPreset\": %d,\n",    s.gifFpsPreset);
+    fprintf(f, "  \"gifWidth\": %d,\n",        s.gifWidth);
+    fprintf(f, "  \"gifMaxSeconds\": %d,\n",   s.gifMaxSeconds);
     fprintf(f, "  \"micAgc\": %s,\n",         s.micAgc ? "true" : "false");
     fprintf(f, "  \"micDenoise\": %s,\n",     s.micDenoise ? "true" : "false");
     fprintf(f, "  \"micEchoSuppress\": %s,\n", s.micEchoSuppress ? "true" : "false");

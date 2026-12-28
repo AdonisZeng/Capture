@@ -4,6 +4,7 @@
 #include "app_state.h"
 #include "settings/settings.h"
 #include "recorder/recorder.h"
+#include "recorder/gif_export.h"
 #include "audio/audio.h"
 #include "capture/capture.h"
 #include "core/util.h"
@@ -63,6 +64,13 @@ const int kOffsetValues[] = { -200, -100, -50, 0, 50, 100, 200 };
 // 崩溃/断电最多损失当前这一片
 const char* const kSegItems[] = { "不分段", "每 10 分钟", "每 30 分钟", "每 60 分钟" };
 const int kSegValues[] = { 0, 10, 30, 60 };
+
+// 动态 GIF 导出档位（与 recorder/gif_export.h 的 GifFpsPresetDelayCs 索引同源）
+const char* const kGifFpsItems[] = { "10 fps（推荐，体积小）", "12.5 fps（较流畅）", "20 fps（最流畅，体积大）" };
+const char* const kGifWidthItems[] = { "480 px", "640 px（推荐）", "960 px", "1280 px" };
+const int kGifWidthValues[] = { 480, 640, 960, 1280 };
+const char* const kGifDurItems[] = { "最多 10 秒", "最多 30 秒", "最多 60 秒", "不限（整段导出）" };
+const int kGifDurValues[] = { 10, 30, 60, 0 };
 
 // 数组元素个数，避免 items/values 两张表长度对不上
 template <typename T, size_t N>
@@ -291,7 +299,8 @@ void DrawRecordPage(const UiContext& ctx)
     // 标签列宽由最长标签实测得出，改文案或字号后不会错位
     static const char* const kFormLabels[] = { "目录", "文件名", "帧率", "分辨率", "码率",
                                                "关键帧", "分段",
-                                               "输出设备", "麦克风", "音量", "音频码率" };
+                                               "输出设备", "麦克风", "音量", "音频码率",
+                                               "GIF 帧率", "GIF 宽度", "GIF 时长" };
     const float labelW = MeasureLabelColumn(kFormLabels, CountOf(kFormLabels));
     const float btnH = Control::ButtonLg;
     // 底部固定区：输出概要两行小字 + 主按钮
@@ -848,7 +857,66 @@ void DrawRecordPage(const UiContext& ctx)
     if (busy)
         ImGui::EndDisabled();
 
-    // 最近录制：放在 EndDisabled 之外，录制/保存中也能点开上一次的文件
+    // GIF 动图导出与最近录制：放在录制配置 EndDisabled 之外，
+    // 录制中也能调整导出参数或导出历史 MP4；只在本任务进行中禁用触发按钮
+    SectionDivider();
+    SectionTitle("导出 GIF 动图");
+    const bool gifBusy = st.gifExporting.load();
+
+    ImGui::BeginDisabled(gifBusy);
+    {
+        int idx = cfg.gifFpsPreset;
+        if (ComboRow("gif_fps", "GIF 帧率", labelW, kGifFpsItems, CountOf(kGifFpsItems), &idx))
+        {
+            cfg.gifFpsPreset = idx;
+            SaveSettings(cfg);
+        }
+        ImGui::Dummy(ImVec2(0.0f, Space::Xs + 2.0f));
+
+        int widx = ValueToIndex(kGifWidthValues, CountOf(kGifWidthValues), cfg.gifWidth, 1);
+        if (ComboRow("gif_w", "GIF 宽度", labelW, kGifWidthItems, CountOf(kGifWidthItems), &widx))
+        {
+            cfg.gifWidth = kGifWidthValues[widx];
+            SaveSettings(cfg);
+        }
+        ImGui::Dummy(ImVec2(0.0f, Space::Xs + 2.0f));
+
+        int didx = ValueToIndex(kGifDurValues, CountOf(kGifDurValues), cfg.gifMaxSeconds, 1);
+        if (ComboRow("gif_dur", "GIF 时长", labelW, kGifDurItems, CountOf(kGifDurItems), &didx))
+        {
+            cfg.gifMaxSeconds = kGifDurValues[didx];
+            SaveSettings(cfg);
+        }
+        HintText("纯系统编码，无需 ffmpeg；GIF 无声音、256 色有损，时长/尺寸越大越慢、文件越大");
+    }
+
+    const float gifFullW = ImGui::GetContentRegionAvail().x;
+    if (SecondaryButton("gif_pick", "选择 MP4 导出 GIF…", ImVec2(gifFullW, Control::ButtonSm), nullptr))
+        st.wantExportGifPick = true;
+    ImGui::EndDisabled();
+
+    if (gifBusy)
+    {
+        ImGui::ProgressBar(st.gifExportPercent.load() / 100.0f, ImVec2(gifFullW, Control::ButtonSm));
+        if (SecondaryButton("gif_cancel", "取消 GIF 导出", ImVec2(gifFullW, Control::ButtonSm), nullptr))
+            st.gifExportCancel.store(true);
+    }
+    if (!st.gifLastPath.empty())
+    {
+        std::string name = WideToUtf8Str(st.gifLastPath);
+        const size_t pos = name.find_last_of("\\/");
+        std::string base = (pos == std::string::npos) ? name : name.substr(pos + 1);
+        base = TruncateUtf8(base, 40);
+        std::string label = std::string("最近导出：") + base + "（点击定位）";
+        if (SecondaryButton("gif_locate", label.c_str(),
+                            ImVec2(gifFullW, Control::ButtonSm), nullptr))
+        {
+            if (!RevealInExplorer(st.gifLastPath))
+                st.errPopup = "无法定位 GIF 文件，可能已被移动或删除";
+        }
+    }
+
+    // 最近录制：保留点击定位原文件，右侧「转 GIF」按上方参数直接导出该 MP4
     if (!st.recentRecs.empty())
     {
         SectionDivider();
@@ -861,19 +929,27 @@ void DrawRecordPage(const UiContext& ctx)
             std::string name = WideToUtf8Str(p);
             const size_t pos = name.find_last_of("\\/");
             std::string base = (pos == std::string::npos) ? name : name.substr(pos + 1);
-            base = TruncateUtf8(base, 40);
-            char rid[32] = {};
+            base = TruncateUtf8(base, 30);
+            char rid[32] = {}, gid[32] = {};
             snprintf(rid, sizeof(rid), "recent_rec_%d", shown);
+            snprintf(gid, sizeof(gid), "recent_gif_%d", shown);
+            const float rowW = ImGui::GetContentRegionAvail().x;
+            const float gifBtnW = 72.0f;
+            const float fileBtnW = rowW - gifBtnW - Space::Sm;
             if (SecondaryButton(rid, base.c_str(),
-                                ImVec2(ImGui::GetContentRegionAvail().x, Control::ButtonSm),
-                                nullptr))
+                                ImVec2(fileBtnW, Control::ButtonSm), nullptr))
             {
                 if (!RevealInExplorer(p))
                     st.errPopup = "无法定位文件，可能已被移动或删除";
             }
+            ImGui::SameLine(0.0f, Space::Sm);
+            ImGui::BeginDisabled(gifBusy);
+            if (SecondaryButton(gid, "转 GIF", ImVec2(gifBtnW, Control::ButtonSm), nullptr))
+                st.wantExportGifSrc = p;
+            ImGui::EndDisabled();
             ++shown;
         }
-        HintText("点击定位到文件");
+        HintText("点击文件名定位 MP4；点右侧「转 GIF」按上方参数导出");
     }
 
     ImGui::EndChild();   // 配置区结束

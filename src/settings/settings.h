@@ -88,6 +88,11 @@ struct Settings
     // 崩溃容忍容器：用分片 MP4（fMP4）写盘，索引周期性落盘，进程被强杀/断电后
     // 文件通常仍可播放。代价是个别老播放器不认 fMP4，故默认关闭
     bool         fragmentedMp4  = false;
+    // ---- MP4 导出动态 GIF（纯 WIC + MF，见 recorder/gif_export.h）----
+    // GIF 无音轨、256 色有损；参数只影响导出，不影响 MP4 录制
+    int          gifFpsPreset   = 0;    // 0=10fps(10cs) 1=12.5fps(8cs) 2=20fps(5cs)
+    int          gifWidth       = 640;  // 目标宽度（等比缩小不放大）：480 / 640 / 960 / 1280
+    int          gifMaxSeconds  = 30;   // 最长导出秒数：10 / 30 / 60 / 0(不限)
 
     // ---- 音频增强（麦克风链路，见 src/audio/audio_fx.h）----
     bool         micAgc         = false;  // 自动增益（AGC）

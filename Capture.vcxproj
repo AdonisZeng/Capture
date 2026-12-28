@@ -204,6 +204,7 @@
     <ClInclude Include="src\graphics\graphics.h" />
     <ClInclude Include="src\capture\capture.h" />
     <ClInclude Include="src\recorder\recorder.h" />
+    <ClInclude Include="src\recorder\gif_export.h" />
     <ClInclude Include="src\audio\audio.h" />
     <ClInclude Include="src\audio\mixer.h" />
     <ClInclude Include="src\core\log.h" />
@@ -250,6 +251,7 @@
     <ClCompile Include="src\graphics\graphics.cpp" />
     <ClCompile Include="src\capture\capture.cpp" />
     <ClCompile Include="src\recorder\recorder.cpp" />
+    <ClCompile Include="src\recorder\gif_export.cpp" />
     <ClCompile Include="src\audio\audio.cpp" />
     <ClCompile Include="src\audio\mixer.cpp" />
     <ClCompile Include="src\core\log.cpp" />
