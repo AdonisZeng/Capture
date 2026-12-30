@@ -7,6 +7,7 @@
 #include <commdlg.h>        // GetSaveFileNameW（另存为）
 #include <mfapi.h>
 #include <shellapi.h>
+#include <wtsapi32.h>       // WTSRegisterSessionNotification / WM_WTSSESSION_CHANGE（解锁/远控切换自愈）
 #include <wrl/client.h>
 #include <string>
 #include <vector>
@@ -113,6 +114,13 @@ static bool      g_shotRestoreWin = false; // 框选结束后是否需要恢复�
 // 本次截图是否为「长截屏」入口（热键/按钮）。长截屏仍需框选选区域，
 // 区别只在框选里预先选中「长截屏」动作，省去用户再点一次操作栏按钮
 static bool      g_shotLongShot = false;
+// 本次截图已为「等帧超时 / 纯黑底图」重建过几次 WGC 会话（防无限重试，BeginShot 时清零）
+static int       g_shotRetry = 0;
+constexpr int    kShotMaxCaptureRetries = 3;
+// 系统显示/会话/电源事件触发的预览捕获自愈请求（主循环防抖消费，不走 wantCaptureRestart 的提示文案）
+static bool      g_captureAutoHealPending = false;
+static ULONGLONG g_captureAutoHealTick = 0;
+static ULONGLONG g_lastAutoHealDoneTick = 0;
 // 「上次截图」缩略图的最长边上限。D3D11 纹理单边上限 16384，而长截屏结果
 // 很容易超过它（一张 800×30000 的长图），必须先降采样再建 SRV。
 // 取 4096：界面预览最大也就几百像素，4096 足够清晰且 VRAM 占用可控
@@ -391,9 +399,37 @@ static void UpdatePreview()
 // ---------------------------------------------------------------------------
 // 截屏
 // ---------------------------------------------------------------------------
-static void DoShot(bool longShot = false);   // 定义在下方；托盘场景下 BeginShot 会直接调用
+static void DoShot(bool longShot = false);   // 定义在下方；主循环 WaitFrame 等帧完成后调用
 // 预览捕获启动（定义在 DoShot 之后）：长截屏要独占显示器，跑完靠它恢复预览
 static bool StartPreviewCapture(std::wstring& err);
+// 预览/截图捕获异常时的原地自愈重启（重解析当前显示器 HMONITOR 并新建 WGC 会话；录制中拒绝执行）
+static bool RestartPreviewCaptureForRecovery(const wchar_t* reason);
+
+// 输入桌面是否为普通用户桌面（锁屏/UAC 安全桌面下为 Winlogon 等，此时 WGC 不出帧属正常）
+static bool IsDefaultInputDesktop()
+{
+    HDESK hDesk = OpenInputDesktop(0, FALSE, DESKTOP_READOBJECTS);
+    if (!hDesk)
+        return false;
+    wchar_t name[64] = {};
+    DWORD needed = 0;
+    const bool ok = GetUserObjectInformationW(hDesk, UOI_NAME, name, sizeof(name), &needed) != FALSE
+                    && _wcsicmp(name, L"Default") == 0;
+    CloseDesktop(hDesk);
+    return ok;
+}
+
+// 截图失败反馈：主窗口可见走界面内弹窗，托盘隐藏态用置顶系统框，保证用户一定看得见原因
+static void ReportShotFailure(const std::wstring& msg)
+{
+    LOG_ERR(L"截图失败: %s", msg.c_str());
+    g_st.SetToast(msg);
+    if (IsWindowVisible(g_hwnd))
+        g_st.errPopup = WideToUtf8Str(msg);
+    else
+        MessageBoxW(nullptr, msg.c_str(), L"Capture - 截图失败",
+                    MB_ICONWARNING | MB_TOPMOST | MB_SETFOREGROUND);
+}
 
 // 框选结束后恢复主窗口：只有截图前确实可见（非最小化到托盘）才需要恢复
 static void RestoreWindowAfterShot()
@@ -405,7 +441,9 @@ static void RestoreWindowAfterShot()
     SetForegroundWindow(g_hwnd);
 }
 
-// 发起一次截图：先隐藏主窗口，等新帧到达后再进框选（见主循环的 WaitFrame）
+// 发起一次截图：主窗口可见时先隐藏，统一进 WaitFrame 等两帧新画面再进框选。
+// 托盘隐藏态同样等新鲜帧：长驻预览会话在锁屏/远控切换显示器拓扑后可能只剩残影或纯黑帧，
+// 直接读 latestTex_ 会把陈旧帧/黑帧当成冻结帧铺给用户。
 static void BeginShot()
 {
     // 输出去向完全由快捷操作栏决定，不再有「两种输出都关」的死局，故无需拦截
@@ -417,19 +455,21 @@ static void BeginShot()
 
     // 托盘/最小化状态下窗口本就不可见，画面里没有本程序窗口，可直接截
     g_shotRestoreWin = IsWindowVisible(g_hwnd) && !IsIconic(g_hwnd);
-    if (!g_shotRestoreWin)
+    if (g_shotRestoreWin)
+        ShowWindow(g_hwnd, SW_HIDE);
+
+    g_shotRetry = 0;
+    const bool windowMinimized = (g_cfg.captureSource == CapWindow && IsIconic(g_st.capWindow));
+    if (!g_st.IsBusy() && g_recPhase == RecPhase::None &&
+        (!g_cap.IsRunning() || g_cap.IsItemClosed() ||
+         (!windowMinimized && g_cap.LastFrameAgeMs() > 1500)))
     {
-        // 窗口本就隐藏（托盘）：不必等新帧，直接进框选。
-        // 长截屏请求在这里一并消费，否则标志会留到下一次普通截图
-        const bool ls = g_shotLongShot;
-        g_shotLongShot = false;
-        DoShot(ls);
-        return;
+        if (RestartPreviewCaptureForRecovery(L"截图前发现会话未运行/被关闭/断流"))
+            ++g_shotRetry;
     }
 
     g_shotFrameMark = g_st.frameCount.load();
     g_shotHideTick = GetTickCount64();
-    ShowWindow(g_hwnd, SW_HIDE);
     g_shotPhase = ShotPhase::WaitFrame;
 }
 
@@ -913,8 +953,32 @@ static void DoShot(bool longShot)
     if (!GrabLatestFrame(g_cap, img))
     {
         RestoreWindowAfterShot();
-        g_st.errPopup = "尚未捕获到画面，无法截图";
-        LOG_ERR(L"截图失败: 无可用帧");
+        ReportShotFailure(L"尚未捕获到画面，无法截图");
+        return;
+    }
+
+    // 僵尸 WGC 会话（如远控软件切换虚拟屏/物理屏重枚举后）仍持续回调，但画面全是纯黑。
+    // 非录制态下自动重建会话并重新等两帧新画面，不把整块黑遮罩甩给用户；
+    // 重试后仍全黑则明确报错（远控隐私屏等外部拦截无法靠重启会话绕过）。
+    // 只对非窗口来源做全黑判定：窗口来源本身截一个纯黑窗口在理论上合法。
+    if (g_cfg.captureSource != CapWindow && IsBlackImage(img) && !g_st.IsBusy())
+    {
+        if (g_shotRetry < kShotMaxCaptureRetries &&
+            RestartPreviewCaptureForRecovery(L"截图底图纯黑"))
+        {
+            ++g_shotRetry;
+            LOG_WARN(L"截图底图为纯黑: 已重建 WGC 会话，重新等新帧 (%d/%d)",
+                     g_shotRetry, kShotMaxCaptureRetries);
+            g_shotFrameMark = g_st.frameCount.load();
+            g_shotHideTick = GetTickCount64();
+            g_shotLongShot = longShot;   // 主循环下一轮 DoShot 从这里取回长截屏意图
+            g_shotPhase = ShotPhase::WaitFrame;
+            return;
+        }
+        RestoreWindowAfterShot();
+        ReportShotFailure(L"画面捕获持续为纯黑（已自动重建捕获会话重试）。\n"
+                          L"若开启了远控软件（如网易UU远程 GameViewer）的「隐私屏/黑屏保护」，"
+                          L"请先关闭该功能或退出远控软件后重试。");
         return;
     }
 
@@ -1150,6 +1214,22 @@ static bool StartPreviewCapture(std::wstring& err)
     HMONITOR hmon = FindMonitor(g_cfg.captureMonitorDevice);
     return g_cap.StartForMonitor(hmon, g_gfx.Device(),
                                 g_cfg.includeCursor, OnCaptureFrame, err);
+}
+
+static bool RestartPreviewCaptureForRecovery(const wchar_t* reason)
+{
+    // 录制/保存中严禁重启 g_cap：它是编码器的视频帧来源，掐断会让录制断帧或中止。
+    // 区域框选进行中也不抢它的捕获会话。
+    if (g_st.IsBusy() || g_recPhase != RecPhase::None || g_rotating.load())
+        return false;
+    LOG_INFO(L"预览捕获自愈重启 (%s)", reason ? reason : L"");
+    std::wstring err;
+    if (!StartPreviewCapture(err))
+    {
+        LOG_ERR(L"预览捕获自愈重启失败: %s", err.c_str());
+        return false;
+    }
+    return true;
 }
 
 // ---------------------------------------------------------------------------
@@ -2099,6 +2179,32 @@ static LRESULT WINAPI WndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam)
             g_gfx.Resize(LOWORD(lParam), HIWORD(lParam));
         return 0;
 
+    case WM_DISPLAYCHANGE:
+        // 分辨率/显示器拓扑变化（含远控软件虚拟屏插拔切换）：防抖后在空闲态重建预览捕获
+        g_captureAutoHealPending = true;
+        g_captureAutoHealTick = GetTickCount64();
+        break;
+
+    case WM_POWERBROADCAST:
+        if (wParam == PBT_APMRESUMEAUTOMATIC || wParam == PBT_APMRESUMESUSPEND)
+        {
+            g_captureAutoHealPending = true;
+            g_captureAutoHealTick = GetTickCount64();
+        }
+        break;
+
+    case WM_WTSSESSION_CHANGE:
+        // 解锁 / 远控接入或切回本地都会改变底层显示路径（GameViewer 等远控软件尤其明显），
+        // WGC 会话容易留下僵尸黑帧。锁屏事件本身不处理（锁屏下重启 WGC 也不产帧）。
+        if (wParam == WTS_SESSION_UNLOCK || wParam == WTS_SESSION_LOGON ||
+            wParam == WTS_SESSION_REMOTE_CONTROL || wParam == WTS_REMOTE_CONNECT ||
+            wParam == WTS_CONSOLE_CONNECT)
+        {
+            g_captureAutoHealPending = true;
+            g_captureAutoHealTick = GetTickCount64();
+        }
+        break;
+
     case WM_EXITSIZEMOVE:
         // 记住窗口外框尺寸供下次启动还原（与 settings 的钳制范围一致）。
         // 最大化时跳过：双击标题栏最大化同样会走一次 EXITSIZEMOVE，
@@ -2257,6 +2363,7 @@ static LRESULT WINAPI WndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam)
 
     case WM_DESTROY:
         LOG_INFO(L"收到 WM_DESTROY, 窗口销毁");
+        WTSUnRegisterSessionNotification(hWnd);
         PostQuitMessage(0);
         return 0;
     }
@@ -2453,6 +2560,11 @@ int WINAPI wWinMain(
         MessageBoxW(nullptr, L"窗口创建失败", L"Capture", MB_ICONERROR);
         return 1;
     }
+
+    // 订阅本会话的解锁/远控切换通知（窗口隐藏到托盘时同样会收到）
+    if (!WTSRegisterSessionNotification(g_hwnd, NOTIFY_FOR_THIS_SESSION))
+        LOG_WARN(L"WTS 会话通知注册失败(0x%08lX)，解锁后依赖截图前自检与断流看门狗恢复",
+                 GetLastError());
 
     // 再显式设置一次：类图标在某些 shell 场景下不会自动刷新到任务栏按钮
     if (iconBig)
@@ -2656,14 +2768,43 @@ int WINAPI wWinMain(
         }
         if (g_shotPhase == ShotPhase::WaitFrame)
         {
-            // 至少等两帧：一帧可能仍是隐藏前抓取的，两帧后才必然不含本窗口。
-            // 捕获异常（显卡/权限导致帧停更）时按 400ms 超时兜底，不能一直卡住
+            // 至少等两帧：一帧可能仍是隐藏前/重启会话前的旧帧，两帧后才保证来自当前会话。
+            // 帧停更时不拿旧 latestTex_ 兜底进框选，而是重建会话重试；重试用尽再明确报错。
             const ULONGLONG waited = GetTickCount64() - g_shotHideTick;
-            if (g_st.frameCount.load() >= g_shotFrameMark + 2 || waited >= 400)
+            if (g_st.frameCount.load() >= g_shotFrameMark + 2)
             {
                 const bool ls = g_shotLongShot;
                 g_shotLongShot = false;
                 DoShot(ls);
+            }
+            else if (waited >= 500)
+            {
+                const bool windowMinimized =
+                    (g_cfg.captureSource == CapWindow && IsIconic(g_st.capWindow));
+                if (windowMinimized)
+                {
+                    // 最小化窗口 WGC 不出帧属正常，直接用最近一帧进框选
+                    const bool ls = g_shotLongShot;
+                    g_shotLongShot = false;
+                    DoShot(ls);
+                }
+                else if (!g_st.IsBusy() && g_recPhase == RecPhase::None &&
+                         g_shotRetry < kShotMaxCaptureRetries)
+                {
+                    ++g_shotRetry;
+                    LOG_WARN(L"截图等帧超时(500ms 无足够新帧): 重建会话重试 (%d/%d)",
+                             g_shotRetry, kShotMaxCaptureRetries);
+                    RestartPreviewCaptureForRecovery(L"截图等帧超时");
+                    g_shotFrameMark = g_st.frameCount.load();
+                    g_shotHideTick = GetTickCount64();
+                }
+                else
+                {
+                    g_shotPhase = ShotPhase::None;
+                    g_shotLongShot = false;
+                    RestoreWindowAfterShot();
+                    ReportShotFailure(L"屏幕捕获长时间没有新画面，已放弃本次截图。请重试或重启软件。");
+                }
             }
         }
         if (g_st.wantStartRecord)
@@ -2780,6 +2921,39 @@ int WINAPI wWinMain(
                 g_recPhase = RecPhase::None;
                 RestoreWindowAfterRegion();
                 g_st.SetToast(L"画面来源已变更");
+            }
+        }
+        // 显示拓扑/会话解锁/电源唤醒后的预览捕获自愈：防抖 300ms、仅空闲态执行，最小间隔 5s。
+        // 原地重建会话让预览与后续录制都拿到健康的 WGC 帧流，不弹「画面来源已切换」误导用户。
+        {
+            const ULONGLONG healNow = GetTickCount64();
+            if (g_captureAutoHealPending && !g_st.IsBusy() && !g_rotating.load() &&
+                g_shotPhase == ShotPhase::None && g_recPhase == RecPhase::None &&
+                healNow - g_captureAutoHealTick >= 300 && healNow - g_lastAutoHealDoneTick >= 5000)
+            {
+                g_captureAutoHealPending = false;
+                g_lastAutoHealDoneTick = healNow;
+                RestartPreviewCaptureForRecovery(L"系统显示/会话/电源状态变化");
+            }
+
+            // 空闲断流看门狗（2s 一查）：事件没覆盖到的会话静默失效也能自愈。
+            // 仅在输入桌面为 Default（未锁屏）时判断 5s 无帧断流，避免锁屏/关屏期间空转重启；
+            // 最小化窗口捕获不出帧是正常行为，不参与断流判据。
+        static ULONGLONG lastHealthCheckTick = GetTickCount64();
+            if (healNow - lastHealthCheckTick >= 2000)
+            {
+                lastHealthCheckTick = healNow;
+                const bool capUnhealthy =
+                    !g_cap.IsRunning() || g_cap.IsItemClosed() ||
+                    (g_cfg.captureSource != CapWindow && g_cap.LastFrameAgeMs() > 5000);
+                if (capUnhealthy && !g_st.IsBusy() && !g_rotating.load() &&
+                    g_shotPhase == ShotPhase::None && g_recPhase == RecPhase::None &&
+                    healNow - g_lastAutoHealDoneTick >= 5000 && IsDefaultInputDesktop())
+                {
+                    g_lastAutoHealDoneTick = healNow;
+                    g_captureAutoHealPending = false;
+                    RestartPreviewCaptureForRecovery(L"空闲自检发现捕获断流或会话关闭");
+                }
             }
         }
         if (g_st.wantCursorRefresh)

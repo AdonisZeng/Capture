@@ -21,6 +21,11 @@ struct ImageBGRA
 // 从捕获模块取最新帧到 CPU（DXGI 纹理为 top-down，首行即画面顶部）
 bool GrabLatestFrame(ScreenCapture& cap, ImageBGRA& out);
 
+// 判断整图是否接近纯黑（RGB 全部 <=4，网格稀疏采样）。
+// 用于识别「僵尸 WGC 会话持续产黑帧」：真实桌面有任务栏/图标/文字，
+// 上万采样点不可能全部接近 0；远控隐私屏或显示路径失效时才会全黑。
+bool IsBlackImage(const ImageBGRA& img);
+
 // 按像素矩形裁剪（left/top 含、right/bottom 不含）；越界自动收敛，不足 1px 返回 false
 bool CropImage(const ImageBGRA& src, const RECT& px, ImageBGRA& out);
 

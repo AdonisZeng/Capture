@@ -141,8 +141,21 @@ bool ScreenCapture::StartWithItem(const GraphicsCaptureItem& item, ID3D11Device*
         framePool_ = Direct3D11CaptureFramePool::CreateFreeThreaded(
             d3dDeviceForWgc, DirectXPixelFormat::B8G8R8A8UIntNormalized,
             2, item_.Size());
+        itemClosed_.store(false);
+        lastFrameTick_.store(0);
+        startTickMs_.store(GetTickCount64());
+        firstFrameLogged_ = false;   // 每条新会话各自记录首帧，便于事后判断断流时间点
         frameRevoker_ = framePool_.FrameArrived(auto_revoke,
             { this, &ScreenCapture::OnFrameArrived });
+        // 显示器拓扑变化（远控软件虚拟屏插拔、物理屏断连重枚举等）时系统会关闭 item。
+        // 只置原子标志并记日志：Closed 回调可能与 Close()/Stop() 同栈触发，
+        // 在回调里反向调用 Close 会死锁。会话是否关闭由主循环/截图前检查后再重建。
+        itemClosedRevoker_ = item_.Closed(auto_revoke,
+            [this](const GraphicsCaptureItem&, const winrt::Windows::Foundation::IInspectable&)
+            {
+                itemClosed_.store(true);
+                LOG_WARN(L"WGC 捕获目标已关闭(item.Closed)，等待重建会话");
+            });
         session_ = framePool_.CreateCaptureSession(item_);
 
         // 鼠标光标捕获（低版本 API 缺失时静默降级）
@@ -179,6 +192,7 @@ void ScreenCapture::Stop()
         LOG_INFO(L"WGC 捕获停止");
     // 先撤销帧回调，再关闭会话，避免 Stop 后仍访问已释放对象
     frameRevoker_.revoke();
+    itemClosedRevoker_.revoke();
     if (session_) { try { session_.Close(); } catch (...) {} session_ = nullptr; }
     if (framePool_) { try { framePool_.Close(); } catch (...) {} framePool_ = nullptr; }
     item_ = nullptr;
@@ -189,6 +203,8 @@ void ScreenCapture::Stop()
     latestTex_.Reset();
     latestW_ = latestH_ = 0;
     running_ = false;
+    lastFrameTick_.store(0);
+    startTickMs_.store(0);
 }
 
 void ScreenCapture::SetCursorCapture(bool enable)
@@ -437,6 +453,7 @@ void ScreenCapture::OnFrameArrived(const Direct3D11CaptureFramePool& sender,
         device_->GetImmediateContext(ctx.GetAddressOf());
         ctx->CopySubresourceRegion(newTex.Get(), 0, 0, 0, 0,
                                    srcTex.get(), 0, &srcBox);
+        lastFrameTick_.store(GetTickCount64());
 
         long long ts = frame.SystemRelativeTime().count(); // 已是 100ns 单位（QPC 基准）
         if (!firstFrameLogged_)

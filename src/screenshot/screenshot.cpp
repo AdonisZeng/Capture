@@ -8,6 +8,7 @@
 #include <shlobj_core.h>
 #include <shobjidl_core.h>
 #include <shlwapi.h>
+#include <algorithm>
 #include <cstring>
 #include <cwchar>
 
@@ -73,6 +74,29 @@ bool GrabLatestFrame(ScreenCapture& cap, ImageBGRA& out)
             memcpy(out.pixels.data() + rowBytes * y, src + srcStride * y, rowBytes);
     }
     ctx->Unmap(staging.Get(), 0);
+    return true;
+}
+
+bool IsBlackImage(const ImageBGRA& img)
+{
+    if (!img.Valid())
+        return false;
+
+    // 最多约 128×128 个网格采样点，14MB 全图也只需微秒级；
+    // 只看 RGB 不看 alpha（遮罩 ULW_OPAQUE 与剪贴板 CF_DIB 都不读 alpha）
+    const size_t rowBytes = img.Stride();
+    const UINT stepX = std::max<UINT>(1u, img.w / 128u);
+    const UINT stepY = std::max<UINT>(1u, img.h / 128u);
+    for (UINT y = 0; y < img.h; y += stepY)
+    {
+        const BYTE* row = img.pixels.data() + (size_t)y * rowBytes;
+        for (UINT x = 0; x < img.w; x += stepX)
+        {
+            const BYTE* p = row + (size_t)x * 4;
+            if (p[0] > 4 || p[1] > 4 || p[2] > 4)
+                return false;
+        }
+    }
     return true;
 }
 

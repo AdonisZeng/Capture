@@ -8,6 +8,7 @@
 #include <winrt/base.h>
 #include <winrt/Windows.Foundation.h>
 #include <winrt/Windows.Graphics.Capture.h>
+#include <atomic>
 #include <functional>
 #include <mutex>
 #include <string>
@@ -54,6 +55,20 @@ public:
     void SetCursorCapture(bool enable);
 
     bool IsRunning() const { return running_; }
+    // 捕获目标被系统关闭（如远控软件切换虚拟屏/物理显示器重枚举触发 item.Closed）：
+    // WGC 不会自动恢复这条会话，必须 Stop 后重建
+    bool IsItemClosed() const { return itemClosed_.load(); }
+    // 距最近一次把有效帧写进 latestTex_ 的毫秒数；尚未写过任何帧时返回 ~0ULL
+    ULONGLONG LastFrameAgeMs() const
+    {
+        const ULONGLONG last = lastFrameTick_.load();
+        if (last != 0)
+            return GetTickCount64() - last;
+        // 尚未收到首帧：返回「会话启动至今」的时长而非无穷大，给冷启动留首帧宽限期，
+        // 避免会话刚 Start 几毫秒就被断流看门狗误判为陈旧帧而重启
+        const ULONGLONG started = startTickMs_.load();
+        return started == 0 ? 0 : (GetTickCount64() - started);
+    }
     // 最近一次启动的捕获源在虚拟屏坐标系里的矩形（显示器 = 监视器矩形；
     // 窗口 = 窗口可见矩形）。框选遮罩按它摆放冻结帧：多屏时主显示器未必是
     // 帧的来源，硬套主显示器矩形会让底图与选区整体错位。
@@ -91,7 +106,11 @@ private:
     winrt::Windows::Graphics::Capture::GraphicsCaptureItem item_{ nullptr };
     winrt::Windows::Graphics::Capture::Direct3D11CaptureFramePool framePool_{ nullptr };
     winrt::Windows::Graphics::Capture::Direct3D11CaptureFramePool::FrameArrived_revoker frameRevoker_;
+    winrt::Windows::Graphics::Capture::GraphicsCaptureItem::Closed_revoker itemClosedRevoker_;
     winrt::Windows::Graphics::Capture::GraphicsCaptureSession session_{ nullptr };
+    std::atomic<ULONGLONG> lastFrameTick_{ 0 };
+    std::atomic<ULONGLONG> startTickMs_{ 0 };
+    std::atomic<bool> itemClosed_{ false };
     bool running_ = false;
     bool firstFrameLogged_ = false;   // 仅记录首帧日志，避免刷屏
 };

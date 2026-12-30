@@ -219,6 +219,23 @@ Windows 桌面录屏应用：捕获主显示器画面 + 可选的系统声音/�
   主循环下一次 `GetMessage` 立刻返回 0，整个程序跟着退出。正确做法与框选遮罩一致：
   `WM_DESTROY` 直接 return、循环用 `while (!done) { PeekMessage ... }`、
   只派发 `msg.hwnd == 本窗口` 的消息（否则热键/托盘消息会重入截图流程）。
+- **长驻 WGC 会话跨锁屏/显示器拓扑切换后会进入「僵尸黑帧」态（实测 2026-12-30，v2.4.1 修复）**：
+  本机装有网易 UU 远程（GameViewer，`private_screen=1` + 虚拟显示适配器）时，远控接入会关物理屏
+  （`ScMonitorPower`）、切到 `default_virtual_screen` 并重枚举物理显示器实例（同一物理屏出现多个 PnP `UID`）。
+  切回本地后肉眼看到的屏幕正常，但开机时建的那条 WGC 会话仍在持续回调纯黑帧（不是停帧，
+  `latestTex_` 被黑帧覆盖，GPU 没丢设备，`running_` 一直为 true；日志因只打首帧而毫无动静）。
+  托盘隐藏态 `BeginShot` 原先不等新帧直接吃 `latestTex_`，导致框选整屏纯黑、复制也是黑图。
+  **约定**：
+  1) 托盘隐藏态截图同样进 `ShotPhase::WaitFrame` 等两帧新画面，不直接拿缓存帧进框选；
+  2) 截图前查 `IsItemClosed()` / `LastFrameAgeMs()`；等帧超时（500ms）或抓到纯黑底图（`IsBlackImage` 网格采样）
+     走 `RestartPreviewCaptureForRecovery` 重建会话重试（上限 `kShotMaxCaptureRetries`=3），
+     重试后仍纯黑必须报错（提示检查远控「隐私屏/黑屏保护」），不能继续弹黑遮罩；
+  3) `WM_WTSSESSION_CHANGE`（解锁/远控接入切换，需链 `wtsapi32.lib` + `WTSRegisterSessionNotification`）、
+     `WM_DISPLAYCHANGE`、`WM_POWERBROADCAST` 唤醒会置自愈标志，主循环防抖 300ms 且仅在空闲态重建；
+  4) 空闲断流看门狗判「5s 无新帧」必须先确认输入桌面为 `Default`（`OpenInputDesktop`），
+     锁屏/关屏下 WGC 不出帧属正常；`LastFrameAgeMs()` 在尚未收到首帧时按会话启动时长计，给首帧宽限期；
+  5) `item_.Closed` 回调里只置原子标志并记日志，**绝不能反向调 `Close()`/`Stop()`**（同栈死锁）；
+     录制/保存中（`g_st.IsBusy()`）严禁重启 `g_cap`（编码器帧源会被掐断）。
 
 ## 版本管理与自动更新
 
@@ -336,8 +353,9 @@ Visual Studio 装在 **D 盘**，所以 `where msbuild` / `where cl` 一律找�
 
 ## 截屏链路（区域 / 全屏合一）
 
-- 单一入口（按钮或热键）→ `BeginShot`：主窗口可见时先 `SW_HIDE`，等 WGC 送来 2 帧新画面
-  （超时 400ms 兜底），确保冻结帧里不含本程序窗口；窗口本就隐藏（托盘）则直接进框选。
+- 单一入口（按钮或热键）→ `BeginShot`：主窗口可见时先 `SW_HIDE`，统一进 `WaitFrame` 等 WGC 送来
+  2 帧新画面（托盘隐藏态同样等新鲜帧；500ms 超时或纯黑底图自动重建会话重试，上限 3 次，仍失败明确报错），
+  确保冻结帧来自当前健康会话且不含本程序窗口。
 - `RunSnipping` 建 `WS_POPUP | WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_LAYERED` 遮罩窗口覆盖主显示器，
   底图为冻结帧；`UpdateLayeredWindow(ULW_OPAQUE)` 推画面，故无需关心 GDI 写出的 alpha 字节。
 - 渲染分三层 DIB：帧原图（只填一次）→ 压暗图（初始化时逐通道乘 0.42）→ 合成图
