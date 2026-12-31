@@ -1,9 +1,15 @@
 #include "util.h"
 #include <windows.h>
+#include <wincrypt.h>
 #include <shlobj_core.h>
 #include <shellapi.h>
 #include <cstdio>
+#include <cstring>
 #include <vector>
+
+#ifndef CRYPT_STRING_NOCRLF
+#define CRYPT_STRING_NOCRLF 0x40000000
+#endif
 
 // ---------------------------------------------------------------------------
 // 编码转换
@@ -49,6 +55,99 @@ std::string TruncateUtf8(const std::string& s, size_t maxBytes)
     while (cut > 0 && (s[cut] & 0xC0) == 0x80)
         --cut;
     return s.substr(0, cut) + "…";
+}
+
+// ---------------------------------------------------------------------------
+// DPAPI 敏感字符串保护（链接 crypt32.lib）
+// ---------------------------------------------------------------------------
+namespace
+{
+
+std::wstring BlobToBase64(const BYTE* data, DWORD size)
+{
+    if (!data || size == 0)
+        return L"";
+    DWORD chars = 0;
+    if (!CryptBinaryToStringA(data, size, CRYPT_STRING_BASE64 | CRYPT_STRING_NOCRLF,
+                              nullptr, &chars) || chars == 0)
+        return L"";
+    std::string narrow((size_t)chars, '\0');
+    if (!CryptBinaryToStringA(data, size, CRYPT_STRING_BASE64 | CRYPT_STRING_NOCRLF,
+                              narrow.data(), &chars))
+        return L"";
+    narrow.resize((size_t)chars);   // 不含末尾 NUL 或包含后去掉
+    while (!narrow.empty() && narrow.back() == '\0')
+        narrow.pop_back();
+    return std::wstring(narrow.begin(), narrow.end());
+}
+
+bool Base64ToBytes(const std::wstring& b64, std::vector<BYTE>& out)
+{
+    out.clear();
+    if (b64.empty())
+        return false;
+    std::string narrow;
+    narrow.reserve(b64.size());
+    for (wchar_t c : b64)
+    {
+        if (c == L'\r' || c == L'\n' || c == L' ' || c == L'\t')
+            continue;
+        if (c > 0x7F)
+            return false;
+        narrow.push_back((char)c);
+    }
+    if (narrow.empty())
+        return false;
+    DWORD bytes = 0;
+    if (!CryptStringToBinaryA(narrow.c_str(), (DWORD)narrow.size(), CRYPT_STRING_BASE64,
+                              nullptr, &bytes, nullptr, nullptr) || bytes == 0)
+        return false;
+    out.resize(bytes);
+    if (!CryptStringToBinaryA(narrow.c_str(), (DWORD)narrow.size(), CRYPT_STRING_BASE64,
+                              out.data(), &bytes, nullptr, nullptr))
+    {
+        out.clear();
+        return false;
+    }
+    out.resize(bytes);
+    return true;
+}
+
+}   // namespace
+
+std::wstring ProtectSecretB64(const std::wstring& plain)
+{
+    if (plain.empty())
+        return L"";
+    const wchar_t entropyText[] = L"Capture.Settings.TranslateSecret.v1";
+    DATA_BLOB inBlob{ (DWORD)(plain.size() * sizeof(wchar_t)), (BYTE*)plain.data() };
+    DATA_BLOB entropy{ (DWORD)(sizeof(entropyText) - sizeof(wchar_t)), (BYTE*)entropyText };
+    DATA_BLOB outBlob{ 0, nullptr };
+    if (!CryptProtectData(&inBlob, L"Capture", &entropy, nullptr, nullptr,
+                          CRYPTPROTECT_UI_FORBIDDEN, &outBlob) || !outBlob.pbData)
+        return L"";
+    std::wstring result = BlobToBase64(outBlob.pbData, outBlob.cbData);
+    LocalFree(outBlob.pbData);
+    return result;
+}
+
+std::wstring UnprotectSecretB64(const std::wstring& b64)
+{
+    std::vector<BYTE> raw;
+    if (!Base64ToBytes(b64, raw))
+        return L"";
+    const wchar_t entropyText[] = L"Capture.Settings.TranslateSecret.v1";
+    DATA_BLOB inBlob{ (DWORD)raw.size(), raw.data() };
+    DATA_BLOB entropy{ (DWORD)(sizeof(entropyText) - sizeof(wchar_t)), (BYTE*)entropyText };
+    DATA_BLOB outBlob{ 0, nullptr };
+    if (!CryptUnprotectData(&inBlob, nullptr, &entropy, nullptr, nullptr,
+                            CRYPTPROTECT_UI_FORBIDDEN, &outBlob) || !outBlob.pbData)
+        return L"";
+    std::wstring result;
+    if (outBlob.cbData >= sizeof(wchar_t) && outBlob.cbData % sizeof(wchar_t) == 0)
+        result.assign((const wchar_t*)outBlob.pbData, outBlob.cbData / sizeof(wchar_t));
+    LocalFree(outBlob.pbData);
+    return result;
 }
 
 // ---------------------------------------------------------------------------

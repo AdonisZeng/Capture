@@ -36,16 +36,20 @@ Windows 桌面录屏应用：捕获主显示器画面 + 可选的系统声音/�
 | `src/capture/capture.h/.cpp` | `ScreenCapture`：WGC 捕获封装（`StartForMonitor`/`StartForWindow` + 内部共用的 `StartWithItem`），工作线程回调输出最新帧 BGRA 纹理 + 100ns 时间戳；`EnumerateMonitors/FindMonitor/EnumerateWindows` 供画面来源选择器使用 |
 | `src/screenshot/screenshot.h/.cpp` | `GrabLatestFrame`（纹理→CPU BGRA）/ `CropImage`（按像素矩形裁剪）/ `SaveImage`（WIC，PNG·JPEG·BMP·TIFF·GIF）/ 格式表（`ShotFormatExt`·`ShotFormatLabel`·`StripImageExtension`）/ `CopyToClipboard`（CF_DIB） |
 | `src/recorder/gif_export.h/.cpp` | `ExportMp4ToGif`：纯 MF SourceReader + WIC 的 MP4→动态 GIF 转码（非 UI 线程阻塞调用，支持进度与取消，取消时不落盘）。注意截图格式表的 GIF 是静态单帧，这里是录后 MP4 转多帧动画 GIF，两者互不相关 |
-| `src/screenshot/snipping.h/.cpp` | `RunSnipping`：全屏置顶分层窗口遮罩，冻结帧上拖拽框选；可选的窗口识别（悬停高亮 + 单击截窗口），Esc/右键取消 |
+| `src/screenshot/snipping.h/.cpp` | `RunSnipping`：全屏置顶分层窗口遮罩，冻结帧上拖拽框选；可选窗口识别，Esc/右键取消。**确认后显示图标快捷操作栏**（11 个 36x36 图标按钮 + 悬停自绘 Tooltip + 「分享」展开微信/QQ 图标子面板）；支持 `autoTranslate`（松手直接返回 `SnipAction::Translate`） |
 | `src/screenshot/annotate.h/.cpp` | `RunAnnotator`：标注编辑器（GDI+ 绘制）。矩形/椭圆/直线/箭头/画笔/高亮笔/文字/序号/选择，8 固定色 + 5 档线宽，**画完的图形可选中后移动/缩放/改色/删除，文字可双击重编辑**，操作列表 + 20 步撤销/重做/清空；输入裁剪后的 `ImageBGRA`，输出同尺寸标注图 |
 | `src/screenshot/longshot.h/.cpp` | `RunLongShot`：长截屏（滚动截图）引擎。自己开 WGC 会话逐屏滚动取帧、拼成长图；交互模式带进度小窗（完成 / 改为手动滚动 / 取消）；自动模式靠 `SendInput` 注入滚轮，自适应步长，滚不动或位移不可靠时切手动 |
 | `src/screenshot/longshot_stitch.h/.cpp` | 长截屏拼接核心（纯算法、无 Win32 依赖，可直接黑盒验证）：行签名位移检测 + 流式追加 + 固定行/列（页头页脚侧栏）三模式填充 |
+| `src/ocr/ocr.h/.cpp` | `Windows.Media.Ocr` 离线识别；`StartOcr` 支持可选 `langTag` 指定语言包，`OcrRecognizeBlocking` 供翻译线程同步调用，`GetInstalledOcrLanguageTags` 枚举本机已装 OCR 语言包 |
+| `src/translate/translate.h/.cpp` + `json_min.h` | 云端翻译后端（智谱 GLM / 百度 / 小牛 / 自定义 OpenAI 兼容）：WinHTTP 同步 POST + BCrypt MD5，工作线程内「OCR → 分段串行限速请求 → 限流退避重试一次」串行编排，主循环 `PollTranslate` 非阻塞取结果；`json_min.h` 为支持嵌套/Unicode 代理对的轻量 JSON 解析器 |
+| `src/screenshot/bar_icons.h/.cpp` | 操作栏内嵌图标：`Capture.rc` 以 `RCDATA` 嵌入 `img/bar_icons/*.png`（纯白 + alpha 蒙版，由 `tools/prepare_bar_icons.py` 生成），运行时 WIC 解码缓存 alpha，按前景色 tint 做 2x2 超采样 alpha 混合进遮罩 DIB |
+| `src/ui/ocr_window.h/.cpp` | 结果小窗（按窗口独立 `ResultWin` 状态）：OCR 结果窗（`文字识别`）与翻译结果窗（`截图翻译`）互不影响；翻译窗支持「查看原文 / 查看译文」切换与复制 |
 | `src/recorder/recorder.h/.cpp` | `Recorder`：MF SinkWriter 封装，码率/硬件加速/音频码率可配；视频走系统内存路径，GPU 回读为立即上下文拷贝 + 双暂存错帧阻塞 Map；`WriteVideoFrame`/`WriteAudio`/`Stop`（Finalize 可能阻塞数秒）/`ReleaseDeviceResources` |
 | `src/audio/audio.h/.cpp` | `AudioCapture`：WASAPI 采集封装（`AudioRole::System` 走 eRender+LOOPBACK，`AudioRole::Mic` 走 eCapture），`Open`/`Start`/`Stop` 三段式，设备 ID 可指定（空 = 默认），输出恒为 48kHz/双声道/16bit（float、单声道源自动转换）；`EnumerateAudioDevices` 供设备选择器使用 |
 | `src/audio/mixer.h/.cpp` | `AudioMixer`：系统声音 + 麦克风双路按时间戳对齐后相加（各路增益 + 硬限幅），窗口内缺失数据填静音；两路都开时才用，单路直接透传 |
 | `src/audio/audio_fx.h/.cpp` | `AudioFx`：麦克风增强链（80Hz 高通 → 噪声门 → AGC → 回声侧链衰减 → 软限幅）。`PushSystemRef` 喂系统声音做参考，`ProcessMic` 就地处理 48kHz/16bit 双声道块；回声抑制是半双工侧链衰减，不是 AEC |
 | `src/core/cli.h/.cpp` | 无界面命令行（`--record` / `--shot`）：自己建 D3D11 + WGC + Recorder，复用 capture/recorder/audio/mixer/screenshot/settings/log；结果路径写 stdout，退出码区分失败原因。必须在单实例互斥量与 `LogInit` 之前调用 |
-| `src/core/hotkey.h/.cpp` | 全局快捷键注册（RegisterHotKey），与应用冲突时回退 |
+| `src/core/hotkey.h/.cpp` | 全局快捷键注册（RegisterHotKey），与应用冲突时回退。共 7 个（ID 1..7：截图/录制/显示/暂停/标注/长截屏/`HK_TRANSLATE_ID` 翻译） |
 | `src/core/trayicon.h/.cpp` | 托盘图标与菜单（隐藏窗口后台驻留） |
 | `src/core/appicon.h/.cpp` | 应用图标加载（exe 资源 IDI_CAPTURE） |
 | `src/core/autostart.h/.cpp` | 开机自启动：HKCU Run 注册表读写；启用时始终写当前 exe 路径，供启动时自愈 |
@@ -72,9 +76,25 @@ Windows 桌面录屏应用：捕获主显示器画面 + 可选的系统声音/�
 
 ## 重要约定 / 踩坑记录
 
+- **翻译与 API 密钥约定（2027-01-01 新增）**：
+  1) API Key 绝不写死进代码，也绝不把明文写进 `settings.json`：落盘的 `*KeyEnc` 一律是 `ProtectSecretB64`（DPAPI + 固定 entropy + Base64，纯 ASCII）的结果；设置页编辑缓冲用明文 `char[]`，同步到 `cfg` 时加密。换电脑/换 Windows 账户解不开（返回空串，用户重填即可），不能当 bug 崩溃。
+  2) 各家 Key 分开存独立配置键（`transZhipuKeyEnc`/`transBaiduKeyEnc` 等），切换服务商下拉绝不能互相覆盖；`translateProvider` 枚举值只追加不插中间，`translateTargetLang` 用字符串 tag 存。
+  3) **MD5 签名用原始未编码文本，HTTP body 才做 URL Encode**：百度 `sign=MD5(appid+q(原始)+salt+key)`（UTF-8 字节）；小牛 v2 `authStr=MD5(参数名 ASCII 升序拼接 key=value&，含 apikey，原始值)`，`timestamp` 用毫秒且签名与 body 一致；`UrlEncodeUtf8` 是 RFC3986（空格 `%20` 不是 `+`）。
+  4) **`WinHttpCrackUrl` 的查询串在 `lpszExtraInfo`**：自定义 OpenAI 接口若带 `?api-version=` 等参数，只取 `lpszUrlPath` 会把查询串丢掉，必须把 path + extraInfo 一起传给 `WinHttpOpenRequest`。绝不设置 `WINHTTP_OPTION_SECURITY_FLAGS` 忽略证书。
+  5) **百度标准版 ≠ 高级版**：标准版 5 万字符/月、单次 1000 字符、QPS=1（分段 900、间隔 >=1.1s）；用户已实名升高级版并勾选 `transBaiduAdvanced` 才按 5000 字符分段、120ms 间隔。智谱免费模型会换代（glm-4.5-flash 已下线路由到 glm-4.7-flash），故 `transZhipuModel` 可编辑，GLM 调用带 `"thinking":{"type":"disabled"}` 关思考，自定义 OpenAI 后端不发非标准 `thinking` 字段。
+  6) **主循环轮询线程纪律照旧**：`PollTranslate` 非阻塞，月度用量累计、`g_cfg` 修改和 `SaveSettings` 只在主线程做（跨月自动清零 `transUsageMonth`）；设置页「测试翻译」结果（`wasTest=true`）只写回 `AppState::transTestText` 供卡片显示，绝不弹结果窗。
+- **图标操作栏与内嵌图标约定（2027-01-01 新增）**：
+  1) 发布物是单文件绿色 exe，图标**必须作为 `RCDATA` 资源打进 exe**，运行时不许读 `img/` 目录。换图标流程：替换 `img/` 下原图后运行 `python tools/prepare_bar_icons.py`，再重新编译。
+  2) `FindResourceW` 的资源类型用 `MAKEINTRESOURCEW(10)`（即 `RT_RCDATA`），避免在没定义 `UNICODE` 宏的编译里 `RT_RCDATA` 变成 ANSI 串报类型错。
+  3) 图标绘制直接往 `hdcWork` 的 DIB（`c.workBits`）做 alpha 混合：必须先在 `Compose` 里用 GDI 画完按钮底块并 `GdiFlush()`，再写 DIB 像素，之后再画 Tooltip；图标栏是 `ULW_OPAQUE`，不需要管目标 alpha。
+  4) **Tooltip 直接画在遮罩自身的 DIB 上，不新建 HWND**（避开新置顶窗口 `ImmAssociateContext` 输入法崩溃坑与 Z 序/焦点问题）。悬停 450ms 由现有 50ms `kEscTimerId` 定时器检测，**只在 `tipVisible` 翻转时调一次 `Compose`**，分享子菜单展开或鼠标移出/点击按钮时立即隐藏。
+  5) 脚本自动化模拟悬停测试注意：只用 `SetCursorPos` 不保证向窗口派发 `WM_MOUSEMOVE`，要用 `mouse_event(MOUSEEVENTF_MOVE)`（或 `SendInput`）合成真实鼠标移动输入。
+  6) `HotkeyManager` 现在 `N=7`（`hotkey.cpp` 的 `ids/outs/oks` 同步扩），UI 侧 `kHotkeyCount=7`、`SetHotkeyText` 七参、`ui_app.h` 的 `UiContext::hotkeyTranslate`、`page_capture.cpp` 快捷键提示同步。新键 `hotkeyTranslate`（默认 `Ctrl+Shift+T`）是新增字段，**不参与**旧的 `hotkeyScheme`（Ctrl+Alt→Ctrl+Shift）代际迁移。
+
 - **源文件必须保存为 UTF-8 编码；MSVC 编译必须带 `/utf-8`**（已在 vcxproj 四个配置中配置）。
   历史教训：UTF-8 无 BOM 的中文源文件在默认代码页 936（GBK）下会产生 C4819/C2143/C2001 等编译错误。
-- 链接依赖：`d3d11.lib;dxgi.lib;d3dcompiler.lib;windowsapp.lib;mfplat.lib;mfreadwrite.lib;mfuuid.lib;ole32.lib;windowscodecs.lib;shell32.lib;comctl32.lib;shlwapi.lib;propsys.lib;winhttp.lib;imm32.lib;dwmapi.lib`
+- 链接依赖：`d3d11.lib;dxgi.lib;d3dcompiler.lib;windowsapp.lib;mfplat.lib;mfreadwrite.lib;mfuuid.lib;ole32.lib;windowscodecs.lib;shell32.lib;comctl32.lib;shlwapi.lib;propsys.lib;winhttp.lib;imm32.lib;dwmapi.lib;gdiplus.lib;comdlg32.lib;dbghelp.lib;bcrypt.lib;wtsapi32.lib;crypt32.lib`
+  （`crypt32.lib` 供 DPAPI `CryptProtectData`/`CryptUnprotectData` 与 Base64 编解码；`bcrypt.lib` 供 MD5/SHA-256）
   （`propsys.lib` 读设备友好名的 `PropVariant` 接口；`winhttp.lib`
   供 `core/update.cpp` 做 HTTPS；`imm32.lib` 供框选遮罩解绑 IME；
   `dwmapi.lib` 供框选遮罩读 `DWMWA_EXTENDED_FRAME_BOUNDS`/`DWMWA_CLOAKED`）。
@@ -419,6 +439,29 @@ Visual Studio 装在 **D 盘**，所以 `where msbuild` / `where cl` 一律找�
     「按 Esc 想取消选中却把整张图的标注全丢了」。
 
 ## 变更记录（只记功能级变更，小修不记）
+
+- 2027-01-01 区域截图翻译（云端 API 用户自配 Key）+ 快捷操作栏图标化 + OCR 可选识别语言
+  （Release|x64 与 Release|Win32 全量构建通过；黑盒/集成测试 41 项 + 本地 mock HTTP 全链路 +
+  实机 GUI 热键/真 OCR+mock 翻译/原文译文切换/11 图标绘制/Tooltip/分享子面板冒烟全过）：
+  - **新模块**：`src/translate/translate.h/.cpp` + `json_min.h`（4 后端：智谱 `glm-4.7-flash` 默认推荐、
+    百度（区分标准/高级版）、小牛 v2（每日 20 万字免费，`authStr` MD5）、自定义 OpenAI 兼容含本地 Ollama）。
+    分段按换行优先、超长硬切不拆代理对，串行限速请求，限流最多退避 1.6s 重试一次。
+  - **设置页**：「截图翻译」卡片（`PushCardStyle + BeginChild(ImGuiChildFlags_Borders | ImGuiChildFlags_AutoResizeY)`），
+    服务商下拉 + 右侧「?」弹模态申请指南（含对应官网、免费政策、分步申请教程、「打开申请网站」「复制网址」按钮）；
+    各服务商独立凭据框（Key 密码遮罩可切显示，DPAPI 加密落盘，各自独立保存）、目标语言与 OCR 识别语言下拉、
+    月度本机用量估算与软上限（千字符，0 不限）、「测试翻译」按钮（测输入框当前内容并顺手保存）。
+  - **图标操作栏**：主栏 11 个 36x36 图标按钮（新增 `BarTranslate`/`SnipAction::Translate` 均追加在枚举末尾），
+    100% DPI 总宽 466px（原文字栏 ~666px，新增「翻译」文字按钮后本将达 ~730px）；「分享」子面板改微信/QQ 图标按钮；
+    打码小工具栏与标注编辑器按钮保持原样未动。
+  - **OCR 与结果窗**：`StartOcr` 增加 `langTag`（空=原默认中文优先逻辑，修复写死中文引擎导致英文/日文识别差的问题），
+    抽出 `OcrRecognizeBlocking` 供翻译线程直接同步调用；结果窗重构为按 HWND 独立状态，OCR 窗与翻译窗互不覆盖。
+  - **热键**：新增 `hotkeyTranslate`（默认 `Ctrl+Shift+T`），`HotkeyManager` N 6→7，`HK_TRANSLATE_ID=7`；
+    截屏页新增「截图翻译」入口按钮。热键入口松手即自动翻译，普通截图在操作栏点「翻译」图标翻译调整后的选区。
+  - **配置新增键**：`translateProvider`（默认 0=智谱）、`translateTargetLang`（`zh-Hans` 等字符串）、`ocrLangTag`、
+    `transBaiduAdvanced`、`transZhipuKeyEnc`/`transBaiduKeyEnc`/`transNiuKeyEnc`/`transCustomKeyEnc`（均为 DPAPI Base64 密文）、
+    `transZhipuModel`/`transBaiduAppId`/`transNiuAppId`/`transCustomUrl`/`transCustomModel`、`transUsageMonth`/
+    `transUsageChars`/`transMonthlyLimitK`、`hotkeyTranslate`。全部经真实 `settings.cpp` 哨兵值往返 + 无明文检查 +
+    老配置升级 + 越界回落黑盒实测通过。
 
 - 2026-12-28 MP4 导出动态 GIF（v2.4.0）：新增 `src/recorder/gif_export.h/.cpp`（MF SourceReader
   解码 + WIC 多帧 GIF 编码，纯系统组件无 ffmpeg 依赖，无限循环），录屏页新增「导出 GIF 动图」

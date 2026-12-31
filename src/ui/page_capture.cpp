@@ -97,6 +97,20 @@ void DrawCapturePage(const UiContext& ctx)
     else
         HintTextColored("需要先捕获到画面", Pal::Warning());
 
+    // 截图翻译：热键入口框选松手即翻；普通截屏确认选区后也可点操作栏的「翻译」图标
+    ImGui::Dummy(ImVec2(0.0f, Space::Sm));
+    char hkTrans[48] = {};
+    strncpy_s(hkTrans, WideToUtf8Str(ctx.hotkeyTranslate).c_str(), _TRUNCATE);
+    if (SecondaryButton("trans_shot", "截图翻译（识别后云端翻译）",
+                        ImVec2(availW, Control::ButtonLg), hkTrans) && hasFrame)
+    {
+        st.wantTranslate = true;
+    }
+    if (hasFrame)
+        HintText("首次使用请到「设置 → 截图翻译」选服务商并配置免费 API Key；操作栏图标悬停可见功能名");
+    else
+        HintTextColored("需要先捕获到画面", Pal::Warning());
+
     SectionDivider();
     SectionTitle("输出");
 
@@ -127,7 +141,7 @@ void DrawCapturePage(const UiContext& ctx)
     ImGui::Dummy(ImVec2(0.0f, Space::Xs));
     if (ToggleRow("shot_autocopy", "保存后自动复制到剪贴板", &cfg.shotAutoCopy))
         SaveSettings(cfg);
-    HintText("截图后一律先显示快捷操作栏：复制只进剪贴板、不落盘；保存直接存到上面的目录；另存为可自己选路径");
+    HintText("截图后显示图标快捷操作栏（鼠标悬停 0.5 秒显示名称）：复制只进剪贴板、不落盘；保存直接存到上面的目录；另存为可自己选路径");
     if (cfg.shotAutoCopy)
         HintText("点「保存」或「另存为」写盘成功后，会自动把图片复制到剪贴板");
 

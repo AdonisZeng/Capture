@@ -239,6 +239,12 @@
     <ClCompile Include="imgui\backends\imgui_impl_win32.cpp">
       <Filter>imgui</Filter>
     </ClCompile>
+    <ClCompile Include="src\\translate\\translate.cpp">
+      <Filter>src\translate</Filter>
+    </ClCompile>
+    <ClCompile Include="src\\screenshot\\bar_icons.cpp">
+      <Filter>src\screenshot</Filter>
+    </ClCompile>
   </ItemGroup>
   <ItemGroup>
     <Text Include="imgui\LICENSE.txt">

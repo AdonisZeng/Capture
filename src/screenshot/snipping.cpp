@@ -10,6 +10,7 @@
 #include "snipping.h"
 #include "screenshot/annotate.h"
 #include "screenshot/longshot.h"
+#include "screenshot/bar_icons.h"
 #include "core/log.h"
 #include <windowsx.h>
 #include <imm.h>
@@ -57,6 +58,10 @@ constexpr int kBarRadius  = 8;
 constexpr COLORREF kBarBg     = RGB(24, 27, 34);
 constexpr COLORREF kBarBorder = RGB(62, 68, 82);
 constexpr COLORREF kBarBtnBg  = RGB(40, 44, 54);
+// 图标操作栏：方形按钮 36、间距 5（比文字按钮紧凑得多），外观与预览图同源
+constexpr int kIconBarGap     = 5;
+constexpr COLORREF kIconBtnBg = RGB(32, 35, 44);
+constexpr ULONGLONG kTipDelayMs = 450;   // 鼠标悬停约 0.45s 后浮现中文提示
 
 // 打码（马赛克）：块大小按选区显示尺寸自适应，约 max(8, min(选宽,选高)/40) 显示像素。
 // 太小看不出打码效果，太大丢失位置感
@@ -84,6 +89,7 @@ struct SnipCtx
     HBITMAP hbmFrame = nullptr, hbmDim = nullptr, hbmWork = nullptr;
     HGDIOBJ oldFrame = nullptr, oldDim = nullptr, oldWork = nullptr;
     BYTE*   dimBits = nullptr;
+    BYTE*   workBits = nullptr;          // hdcWork 的 DIB 像素首地址（图标直接 alpha 混合写入）
     HFONT   hFont = nullptr;
 
     bool  pickWindow = false;       // 是否启用「悬停识别窗口」（截屏启用，区域录制保持原行为）
@@ -150,6 +156,8 @@ struct SnipCtx
     int  longShotFill    = 0;       // 长截屏静止区填充方式（settings.h 的 LongShotFill）
     // 热键入口：选区一确认就直接跑长截屏，不必再点操作栏按钮
     bool autoLongShot    = false;
+    // 截屏翻译热键入口：松手确认选区后直接以 SnipAction::Translate 结束框选
+    bool autoTranslate   = false;
     // 长截屏期间停/恢复调用方的预览捕获（同一显示器不能有两个 WGC 会话）
     std::function<void()> suspendPreview;
     std::function<void()> resumePreview;
@@ -160,11 +168,15 @@ struct SnipCtx
     BYTE* frameBits = nullptr;             // 帧 DIB 的像素首地址（标注时裁剪取像素）
     bool shareOpen = false;          // “分享”子菜单是否展开
     int  barHover  = -1;             // 当前悬停按钮（-1 = 无）
+    // 图标按钮的悬停文字提示（直接画在遮罩自己的 DIB 上，不新建置顶窗口，避免输入法/焦点问题）
+    int  tipHover  = -1;             // 当前计时对应的目标按钮
+    ULONGLONG tipHoverSince = 0;     // 进入该按钮的时刻 GetTickCount64
+    bool tipVisible = false;         // 提示标签当前是否显示中
     struct BarLayout
     {
         RECT panel{};
-        RECT copy{}, save{}, saveAs{}, mosaic{}, annotate{}, ocr{}, share{}, pin{},
-             longShot{}, close{};
+        RECT copy{}, save{}, saveAs{}, mosaic{}, annotate{}, ocr{}, translate{}, share{},
+             pin{}, longShot{}, close{};
         RECT sharePanel{};
         RECT wechat{}, qq{};
         bool valid = false;
@@ -694,6 +706,7 @@ enum BarHit
     BarMosaicCancel,
     BarWeChat,
     BarQQ,
+    BarTranslate,   // 追加在末尾，保持原有枚举数值不变
 };
 
 int BarScale(const SnipCtx& c, int v)
@@ -715,39 +728,19 @@ int MeasureBarText(SnipCtx& c, const wchar_t* text)
 void LayoutActionBar(SnipCtx& c)
 {
     c.bar.valid = false;
-    if (!c.hdcWork)
-        return;   // 字体创建失败时仍按最小宽度布局，保证工具栏可点
 
     const int pad    = BarScale(c, kBarPad);
-    const int gap    = BarScale(c, kBarGap);
-    const int btnH   = BarScale(c, kBarBtnH);
+    const int gap    = BarScale(c, kIconBarGap);
+    const int btnS   = BarScale(c, kBarBtnH);   // 正方形图标按钮 36x36
     const int margin = BarScale(c, kBarMargin);
     const int monR   = c.monX + c.monW;
     const int monB   = c.monY + c.monH;
 
-    auto textW = [&](const wchar_t* s) { return MeasureBarText(c, s); };
-    auto btnW  = [&](const wchar_t* s, int minW) {
-        const int w = textW(s) + pad * 2;
-        return w < minW ? minW : w;
-    };
-
-    // 十个按钮的宽度（含「打码」「贴图」「长截屏」）：顺序即绘制/命中顺序
-    const int wCopy   = btnW(L"复制",     BarScale(c, 56));
-    const int wSave   = btnW(L"保存",     BarScale(c, 56));
-    const int wSaveAs = btnW(L"另存为",   BarScale(c, 68));
-    const int wMosaic = btnW(L"打码",     BarScale(c, 56));
-    const int wAnnot  = btnW(L"标注",     BarScale(c, 56));
-    const int wOcr    = btnW(L"文字识别", BarScale(c, 84));
-    const int wShare  = btnW(L"分享",     BarScale(c, 56));
-    const int wPin    = btnW(L"贴图",     BarScale(c, 56));
-    const int wLong   = btnW(L"长截屏",   BarScale(c, 68));
-    const int wClose  = btnW(L"×",        BarScale(c, 36));
-    // 一行 10 个按钮：宽度必须把新增的也算进去，否则面板比按钮窄，
-    // 靠右钳位后最后一个按钮会顶出面板、点到面板外
-    const int barW    = pad * 2 + wCopy + gap + wSave + gap + wSaveAs + gap +
-                        wMosaic + gap + wAnnot + gap + wOcr + gap + wShare + gap +
-                        wPin + gap + wLong + gap + wClose;
-    const int barH   = pad * 2 + btnH;
+    // 主栏 11 个图标按钮，顺序即绘制与命中顺序：
+    // 复制 / 保存 / 另存为 / 打码 / 标注 / 文字识别 / 翻译 / 分享 / 贴图 / 长截屏 / 关闭
+    constexpr int kMainCount = 11;
+    const int barW = pad * 2 + kMainCount * btnS + (kMainCount - 1) * gap;
+    const int barH = pad * 2 + btnS;
 
     // 锚点：拖拽/窗口选区用选区本身；整屏截图用有底图的矩形
     RECT anchor{ c.monX, c.monY, c.monX + c.monW, c.monY + c.monH };
@@ -765,41 +758,37 @@ void LayoutActionBar(SnipCtx& c)
         y = c.monY + margin;
     const int minX = c.monX + margin;
     const int maxX = monR - margin - barW;
-    // 左右都要夹：锚点取选区右边缘，靠左的小选区会把整个工具栏推到显示器外
     x = ClampI(x, minX, maxX < minX ? minX : maxX);
 
     c.bar.panel = RECT{ x, y, x + barW, y + barH };
-    int bx = x + pad;
-    c.bar.copy     = RECT{ bx, y + pad, bx + wCopy, y + pad + btnH }; bx += wCopy + gap;
-    c.bar.save     = RECT{ bx, y + pad, bx + wSave, y + pad + btnH }; bx += wSave + gap;
-    c.bar.saveAs   = RECT{ bx, y + pad, bx + wSaveAs, y + pad + btnH }; bx += wSaveAs + gap;
-    c.bar.mosaic   = RECT{ bx, y + pad, bx + wMosaic, y + pad + btnH }; bx += wMosaic + gap;
-    c.bar.annotate = RECT{ bx, y + pad, bx + wAnnot, y + pad + btnH }; bx += wAnnot + gap;
-    c.bar.ocr      = RECT{ bx, y + pad, bx + wOcr,  y + pad + btnH }; bx += wOcr + gap;
-    c.bar.share    = RECT{ bx, y + pad, bx + wShare, y + pad + btnH }; bx += wShare + gap;
-    c.bar.pin      = RECT{ bx, y + pad, bx + wPin,  y + pad + btnH }; bx += wPin + gap;
-    c.bar.longShot = RECT{ bx, y + pad, bx + wLong, y + pad + btnH }; bx += wLong + gap;
-    c.bar.close    = RECT{ bx, y + pad, bx + wClose, y + pad + btnH };
+    RECT* slots[kMainCount] = {
+        &c.bar.copy, &c.bar.save, &c.bar.saveAs, &c.bar.mosaic, &c.bar.annotate,
+        &c.bar.ocr, &c.bar.translate, &c.bar.share, &c.bar.pin, &c.bar.longShot, &c.bar.close,
+    };
+    for (int i = 0; i < kMainCount; ++i)
+    {
+        const int bx = x + pad + i * (btnS + gap);
+        *slots[i] = RECT{ bx, y + pad, bx + btnS, y + pad + btnS };
+    }
 
-    // “分享”子菜单：展开时与分享按钮左对齐，下方放不下就翻到上方
-    const int wWx   = btnW(L"微信", BarScale(c, 52));
-    const int wQq   = btnW(L"QQ",   BarScale(c, 52));
-    const int subW  = pad * 2 + wWx + gap + wQq;
-    const int subH  = pad * 2 + btnH;
+    // “分享”子菜单：微信 / QQ 两个图标按钮，与分享按钮左对齐，下方放不下翻到上方
+    const int subGap = BarScale(c, kBarGap);
+    const int subW = pad * 2 + btnS * 2 + subGap;
+    const int subH = pad * 2 + btnS;
     int sx = c.bar.share.left;
     if (sx + subW > monR - margin)
         sx = monR - margin - subW;
     if (sx < minX)
         sx = minX;
-    int sy = c.bar.panel.bottom + gap;
+    int sy = c.bar.panel.bottom + subGap;
     if (sy + subH > monB - margin)
-        sy = c.bar.panel.top - gap - subH;
+        sy = c.bar.panel.top - subGap - subH;
     if (sy < c.monY + margin)
         sy = c.monY + margin;
     c.bar.sharePanel = RECT{ sx, sy, sx + subW, sy + subH };
-    c.bar.wechat = RECT{ sx + pad, sy + pad, sx + pad + wWx, sy + pad + btnH };
-    c.bar.qq     = RECT{ sx + pad + wWx + gap, sy + pad,
-                         sx + pad + wWx + gap + wQq, sy + pad + btnH };
+    c.bar.wechat = RECT{ sx + pad, sy + pad, sx + pad + btnS, sy + pad + btnS };
+    c.bar.qq     = RECT{ sx + pad + btnS + subGap, sy + pad,
+                         sx + pad + btnS * 2 + subGap, sy + pad + btnS };
     c.bar.valid = true;
 }
 
@@ -830,6 +819,123 @@ void DrawBarButton(SnipCtx& c, HDC dc, const RECT& r, const wchar_t* text, bool 
         SelectObject(dc, oldFont);
 }
 
+// 图标按钮样式：无描边圆角底块，悬停亮蓝（关闭按钮悬停亮红），图标居中
+void DrawIconBtnBg(SnipCtx& c, HDC dc, const RECT& r, bool hovered, bool closeStyle = false)
+{
+    COLORREF fill = kIconBtnBg;
+    if (hovered)
+        fill = closeStyle ? RGB(204, 58, 58) : kAccent;
+    DrawRoundPanel(dc, r, BarScale(c, 6), fill, fill);
+}
+
+// 直接在 hdcWork 的 DIB 像素缓冲里绘制染色图标（坐标均为窗口客户区像素）
+void DrawIconGlyph(SnipCtx& c, HDC dc, const RECT& r, BarIcons::Id iconId,
+                   bool hovered, const wchar_t* fallbackText)
+{
+    const int box = BarScale(c, 32);   // 64x64 原图（内含 40x40 内容）画到 32x32 -> 实际内容 20x20
+    const int ix = (r.left + r.right - box) / 2;
+    const int iy = (r.top + r.bottom - box) / 2;
+    if (BarIcons::IsAvailable(iconId) && c.workBits)
+    {
+        const COLORREF tint = hovered ? RGB(255, 255, 255) : RGB(232, 236, 245);
+        BarIcons::Draw(c.workBits, c.winW, c.winH, c.winW * 4, iconId,
+                       ix, iy, box, box, tint);
+        return;
+    }
+    // 资源万一缺失时的文字兜底（保证功能仍可用、可辨认）
+    HGDIOBJ oldFont = c.hFont ? SelectObject(dc, c.hFont) : nullptr;
+    SetBkMode(dc, TRANSPARENT);
+    SetTextColor(dc, hovered ? RGB(255, 255, 255) : RGB(232, 236, 245));
+    RECT tr = r;
+    DrawTextW(dc, fallbackText, -1, &tr, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+    if (oldFont)
+        SelectObject(dc, oldFont);
+}
+
+const wchar_t* BarTipLabel(int hit)
+{
+    switch (hit)
+    {
+    case BarCopy:      return L"复制到剪贴板";
+    case BarSave:      return L"保存图片";
+    case BarSaveAs:    return L"另存为…";
+    case BarMosaic:    return L"打码（马赛克）";
+    case BarAnnotate:  return L"标注";
+    case BarOcr:       return L"文字识别（提取原文）";
+    case BarTranslate: return L"翻译（OCR + 云端翻译）";
+    case BarShare:     return L"分享到微信 / QQ";
+    case BarPin:       return L"贴图置顶";
+    case BarLongShot:  return L"长截屏（滚动拼接）";
+    case BarClose:     return L"关闭（Esc）";
+    default:           return L"";
+    }
+}
+
+// 绘制图标悬停提示（画在遮罩自身的 DIB 上、操作栏最上层，不新建 HWND）
+void DrawBarTooltip(SnipCtx& c, HDC dc)
+{
+    if (!c.tipVisible || c.mosaicMode || c.shareOpen || c.barHover == BarNone)
+        return;
+    const wchar_t* label = BarTipLabel(c.barHover);
+    if (!label || !label[0])
+        return;
+
+    // 找到悬停按钮的矩形作锚点
+    RECT anchor{};
+    bool found = true;
+    switch (c.barHover)
+    {
+    case BarCopy:      anchor = c.bar.copy;     break;
+    case BarSave:      anchor = c.bar.save;     break;
+    case BarSaveAs:    anchor = c.bar.saveAs;   break;
+    case BarMosaic:    anchor = c.bar.mosaic;   break;
+    case BarAnnotate:  anchor = c.bar.annotate; break;
+    case BarOcr:       anchor = c.bar.ocr;      break;
+    case BarTranslate: anchor = c.bar.translate; break;
+    case BarShare:     anchor = c.bar.share;    break;
+    case BarPin:       anchor = c.bar.pin;      break;
+    case BarLongShot:  anchor = c.bar.longShot; break;
+    case BarClose:     anchor = c.bar.close;    break;
+    default:           found = false;           break;
+    }
+    if (!found)
+        return;
+
+    const int padX = BarScale(c, 10);
+    int tw = MeasureBarText(c, label);
+    if (tw <= 0)
+        tw = BarScale(c, 60);
+    const int bw = tw + padX * 2;
+    const int bh = BarScale(c, 26);
+    const int gap = BarScale(c, 8);
+    const int monL = c.monX + BarScale(c, 4);
+    const int monR = c.monX + c.monW - BarScale(c, 4);
+    const int monT = c.monY + BarScale(c, 4);
+    const int monB = c.monY + c.monH - BarScale(c, 4);
+
+    int x = (anchor.left + anchor.right - bw) / 2;
+    x = ClampI(x, monL, (monR - bw < monL) ? monL : (monR - bw));
+
+    // 优先放在操作栏上方；上方空间不足时放到下方，并避开分享子面板
+    int y = c.bar.panel.top - gap - bh;
+    if (y < monT)
+        y = anchor.bottom + gap;
+    if (y > monB - bh)
+        y = monB - bh;
+    if (y < monT)
+        y = monT;
+
+    const RECT box{ x, y, x + bw, y + bh };
+    DrawRoundPanel(dc, box, BarScale(c, 6), kLabelBg, kBarBorder);
+    HGDIOBJ oldFont = c.hFont ? SelectObject(dc, c.hFont) : nullptr;
+    SetBkMode(dc, TRANSPARENT);
+    SetTextColor(dc, RGB(240, 242, 246));
+    RECT tr = box;
+    DrawTextW(dc, label, -1, &tr, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+    if (oldFont)
+        SelectObject(dc, oldFont);
+}
+
 void DrawActionBar(SnipCtx& c, HDC dc)
 {
     LayoutActionBar(c);
@@ -837,39 +943,63 @@ void DrawActionBar(SnipCtx& c, HDC dc)
         return;
 
     DrawRoundPanel(dc, c.bar.panel, BarScale(c, kBarRadius), kBarBg, kBarBorder);
-    DrawBarButton(c, dc, c.bar.copy,     L"复制",     c.barHover == BarCopy);
-    DrawBarButton(c, dc, c.bar.save,     L"保存",     c.barHover == BarSave);
-    DrawBarButton(c, dc, c.bar.saveAs,   L"另存为",   c.barHover == BarSaveAs);
-    DrawBarButton(c, dc, c.bar.mosaic,   L"打码",     c.barHover == BarMosaic);
-    DrawBarButton(c, dc, c.bar.annotate, L"标注",     c.barHover == BarAnnotate);
-    DrawBarButton(c, dc, c.bar.ocr,      L"文字识别", c.barHover == BarOcr);
-    DrawBarButton(c, dc, c.bar.share,    L"分享",     c.barHover == BarShare || c.shareOpen);
-    DrawBarButton(c, dc, c.bar.pin,      L"贴图",     c.barHover == BarPin);
-    DrawBarButton(c, dc, c.bar.longShot, L"长截屏",   c.barHover == BarLongShot);
-    DrawBarButton(c, dc, c.bar.close,    L"×",        c.barHover == BarClose);
+
+    // 1) 先用 GDI 画全部按钮底块与子面板底（图标在底块之后写像素，不被覆盖）
+    struct Item { const RECT* r; BarIcons::Id icon; int hit; const wchar_t* fallback; bool closeStyle; };
+    const Item items[] = {
+        { &c.bar.copy,      BarIcons::Copy,      BarCopy,      L"复", false },
+        { &c.bar.save,      BarIcons::Save,      BarSave,      L"存", false },
+        { &c.bar.saveAs,    BarIcons::SaveAs,    BarSaveAs,    L"存", false },
+        { &c.bar.mosaic,    BarIcons::Mosaic,    BarMosaic,    L"码", false },
+        { &c.bar.annotate,  BarIcons::Annotate,  BarAnnotate,  L"标", false },
+        { &c.bar.ocr,       BarIcons::Ocr,       BarOcr,       L"识", false },
+        { &c.bar.translate, BarIcons::Translate, BarTranslate, L"译", false },
+        { &c.bar.share,     BarIcons::Share,     BarShare,     L"享", false },
+        { &c.bar.pin,       BarIcons::Pin,       BarPin,       L"钉", false },
+        { &c.bar.longShot,  BarIcons::LongShot,  BarLongShot,  L"长", false },
+        { &c.bar.close,     BarIcons::Close,     BarClose,     L"×", true },
+    };
+    for (const auto& it : items)
+        DrawIconBtnBg(c, dc, *it.r, c.barHover == it.hit || (it.hit == BarShare && c.shareOpen), it.closeStyle);
 
     if (c.shareOpen)
     {
         DrawRoundPanel(dc, c.bar.sharePanel, BarScale(c, kBarRadius), kBarBg, kBarBorder);
-        DrawBarButton(c, dc, c.bar.wechat, L"微信", c.barHover == BarWeChat);
-        DrawBarButton(c, dc, c.bar.qq,     L"QQ",   c.barHover == BarQQ);
+        DrawIconBtnBg(c, dc, c.bar.wechat, c.barHover == BarWeChat);
+        DrawIconBtnBg(c, dc, c.bar.qq, c.barHover == BarQQ);
     }
+    // GDI 画完底块后同步一次，随后直接写 DIB 像素不会被 GDI 缓存状态干扰
+    GdiFlush();
+
+    // 2) 直接往 DIB 缓冲 alpha 混合图标
+    for (const auto& it : items)
+        DrawIconGlyph(c, dc, *it.r, it.icon, c.barHover == it.hit || (it.hit == BarShare && c.shareOpen), it.fallback);
+    if (c.shareOpen)
+    {
+        DrawIconGlyph(c, dc, c.bar.wechat, BarIcons::WeChat, c.barHover == BarWeChat, L"微");
+        DrawIconGlyph(c, dc, c.bar.qq,     BarIcons::QQ,     c.barHover == BarQQ,     L"Q");
+    }
+    GdiFlush();
+
+    // 3) Tooltip 永远画在最上层
+    DrawBarTooltip(c, dc);
 }
 
 int HitActionBar(const SnipCtx& c, POINT pt)
 {
     if (!c.bar.valid)
         return BarNone;
-    if (PtInRect(&c.bar.copy, pt))     return BarCopy;
-    if (PtInRect(&c.bar.save, pt))     return BarSave;
-    if (PtInRect(&c.bar.saveAs, pt))   return BarSaveAs;
-    if (PtInRect(&c.bar.mosaic, pt))   return BarMosaic;
-    if (PtInRect(&c.bar.annotate, pt)) return BarAnnotate;
-    if (PtInRect(&c.bar.ocr, pt))      return BarOcr;
-    if (PtInRect(&c.bar.share, pt))    return BarShare;
-    if (PtInRect(&c.bar.pin, pt))      return BarPin;
-    if (PtInRect(&c.bar.longShot, pt)) return BarLongShot;
-    if (PtInRect(&c.bar.close, pt))    return BarClose;
+    if (PtInRect(&c.bar.copy, pt))      return BarCopy;
+    if (PtInRect(&c.bar.save, pt))      return BarSave;
+    if (PtInRect(&c.bar.saveAs, pt))    return BarSaveAs;
+    if (PtInRect(&c.bar.mosaic, pt))    return BarMosaic;
+    if (PtInRect(&c.bar.annotate, pt))  return BarAnnotate;
+    if (PtInRect(&c.bar.ocr, pt))       return BarOcr;
+    if (PtInRect(&c.bar.translate, pt)) return BarTranslate;
+    if (PtInRect(&c.bar.share, pt))     return BarShare;
+    if (PtInRect(&c.bar.pin, pt))       return BarPin;
+    if (PtInRect(&c.bar.longShot, pt))  return BarLongShot;
+    if (PtInRect(&c.bar.close, pt))     return BarClose;
     if (c.shareOpen)
     {
         if (PtInRect(&c.bar.wechat, pt)) return BarWeChat;
@@ -899,6 +1029,8 @@ bool UpdateBarHover(SnipCtx& c, POINT pt)
     // 打码模式的小工具栏独立于操作栏（此时操作栏不显示），命中测试也走它
     if (c.mosaicMode)
     {
+        if (c.tipVisible)
+            c.tipVisible = false;
         const int hit = HitMosaicBar(c, pt);
         if (hit == c.mosaicHover)
             return false;
@@ -907,10 +1039,22 @@ bool UpdateBarHover(SnipCtx& c, POINT pt)
     }
 
     const int hit = HitActionBar(c, pt);
-    if (hit == c.barHover)
-        return false;
-    c.barHover = hit;
-    return true;
+    bool repaint = false;
+    if (hit != c.barHover)
+    {
+        c.barHover = hit;
+        c.tipHover = hit;
+        c.tipHoverSince = GetTickCount64();
+        c.tipVisible = false;   // 换到新按钮重新计时，由定时器在 450ms 后再弹出
+        repaint = true;
+    }
+    // 分享子菜单展开时收起提示标签，避免与微信/QQ子面板重叠
+    if (c.shareOpen && c.tipVisible)
+    {
+        c.tipVisible = false;
+        repaint = true;
+    }
+    return repaint;
 }
 
 void Compose(SnipCtx& c);   // 定义在下方；点击“分享”展开子菜单后需要立即重绘
@@ -1362,14 +1506,27 @@ void FinishSelection(SnipCtx& c)
         c.hasHover  = false;
         c.shareOpen = false;
         c.barHover  = BarNone;
+        c.tipVisible = false;
+        c.tipHover  = -1;
         c.hoverGrip = Grip::None;
-        Compose(c);
         // 热键入口：松手即进长截屏（省去再点一次操作栏按钮）。
         // 置位后由模态循环顶部的 pendingLongShot 分支接管
         if (c.autoLongShot)
         {
             c.autoLongShot = false;   // 只自动跑一次，回来后可手动再点
             c.pendingLongShot = true;
+            Compose(c);
+        }
+        else if (c.autoTranslate)
+        {
+            // 截屏翻译热键：松手直接返回 Translate 动作交给 DoShot 走 OCR+翻译
+            c.autoTranslate = false;
+            c.action = SnipAction::Translate;
+            c.done   = true;
+        }
+        else
+        {
+            Compose(c);
         }
     }
     else
@@ -1391,6 +1548,7 @@ void FinishSelection(SnipCtx& c)
 
 void HandleBarClick(SnipCtx& c, int hit)
 {
+    c.tipVisible = false;   // 点击任何按钮都立即收起悬停提示
     switch (hit)
     {
     case BarCopy:
@@ -1417,9 +1575,15 @@ void HandleBarClick(SnipCtx& c, int hit)
         c.action = SnipAction::Ocr;
         c.done   = true;
         break;
+    case BarTranslate:
+        c.action = SnipAction::Translate;
+        c.done   = true;
+        break;
     case BarShare:
         c.shareOpen = !c.shareOpen;
         c.barHover  = BarShare;
+        c.tipHover  = BarShare;
+        c.tipHoverSince = GetTickCount64();
         Compose(c);
         break;
     case BarWeChat:
@@ -2102,6 +2266,22 @@ LRESULT CALLBACK SnipProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam)
                 c->done = true;
             }
         }
+
+        // 图标按钮悬停文字提示：停留满 450ms 才显示，状态翻转时才重绘一次（不每秒空刷）
+        if (!c->done)
+        {
+            const bool wantShow =
+                (!c->mosaicMode && c->confirmed && c->actionBar &&
+                 !c->dragging && !c->resizing && !c->pendingReselect &&
+                 !c->shareOpen && c->barHover != BarNone &&
+                 c->barHover == c->tipHover &&
+                 (GetTickCount64() - c->tipHoverSince >= kTipDelayMs));
+            if (wantShow != c->tipVisible)
+            {
+                c->tipVisible = wantShow;
+                Compose(*c);
+            }
+        }
         return 0;
 
     case WM_SETCURSOR:
@@ -2206,9 +2386,10 @@ bool RunSnipping(HINSTANCE hinst, const ImageBGRA& frame, SnipSelection& out,
                  bool windowPick, bool actionBar, AnnotateStyle* annotStyle,
                  const RECT* srcRect, ID3D11Device* device, int longShotFill,
                  bool autoLongShot, std::function<void()> suspendPreview,
-                 std::function<void()> resumePreview)
+                 std::function<void()> resumePreview, bool autoTranslate)
 {
     out = SnipSelection{};
+    BarIcons::EnsureLoaded();   // 幂等：首次进框选时从 exe 资源解码图标并缓存 alpha
     // 没有传标注样式时用一个临时对象：样式只用于预选工具/颜色/线宽，
     // 截图流程会传配置里的持久化样式，区域录制等传 nullptr 也不影响功能
     AnnotateStyle localStyle;
@@ -2402,6 +2583,7 @@ bool RunSnipping(HINSTANCE hinst, const ImageBGRA& frame, SnipSelection& out,
     c.device     = device;
     c.longShotFill = longShotFill;
     c.autoLongShot = autoLongShot;
+    c.autoTranslate = autoTranslate;
     c.suspendPreview = std::move(suspendPreview);
     c.resumePreview  = std::move(resumePreview);
     // 主显示器矩形换算到窗口坐标系（区域录制返回时换算回原帧坐标要用）
@@ -2445,6 +2627,7 @@ bool RunSnipping(HINSTANCE hinst, const ImageBGRA& frame, SnipSelection& out,
     void* bitsWork = nullptr;
     c.hbmDim  = CreateTopDownDib(ref, vw, vh, (void**)&c.dimBits);
     c.hbmWork = CreateTopDownDib(ref, vw, vh, &bitsWork);
+    c.workBits = (BYTE*)bitsWork;
 
     if (c.hbmFrame) { c.hdcFrame = CreateCompatibleDC(ref); c.oldFrame = SelectObject(c.hdcFrame, c.hbmFrame); }
     if (c.hbmDim)   { c.hdcDim   = CreateCompatibleDC(ref); c.oldDim   = SelectObject(c.hdcDim,   c.hbmDim); }

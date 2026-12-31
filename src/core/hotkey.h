@@ -12,6 +12,7 @@ struct Settings;
 #define HK_PAUSE_ID   4   // 暂停 / 继续录制
 #define HK_ANNOT_ID   5   // 显示/隐藏录制中的实时标注层
 #define HK_LONGSHOT_ID 6  // 长截屏（滚动截图）
+#define HK_TRANSLATE_ID 7 // 区域截屏翻译
 
 class HotkeyManager
 {
@@ -27,6 +28,7 @@ public:
     bool IsPauseBound()   const { return boundPause_; }
     bool IsAnnotBound()   const { return boundAnnot_; }
     bool IsLongShotBound() const { return boundLongShot_; }
+    bool IsTranslateBound() const { return boundTranslate_; }
 
     // "Ctrl+Shift+S" -> (mods, vk)。支持 Ctrl/Alt/Shift/Win + A-Z 0-9 F1-F12 Space Insert Delete
     static bool Parse(const std::wstring& text, UINT& mods, UINT& vk);
@@ -44,7 +46,9 @@ private:
     HWND hwnd_ = nullptr;
     int  idCapture_ = 0, idRecord_ = 0, idShow_ = 0, idPause_ = 0, idAnnot_ = 0;
     int  idLongShot_ = 0;
+    int  idTranslate_ = 0;
     bool boundCapture_ = false, boundRecord_ = false, boundShow_ = false, boundPause_ = false;
     bool boundAnnot_   = false;
     bool boundLongShot_ = false;
+    bool boundTranslate_ = false;
 };

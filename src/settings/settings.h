@@ -49,6 +49,16 @@ enum LongShotFill
     LongShotFillCount = 3
 };
 
+// 截图翻译服务商（Settings::translateProvider 取值）。新值只能追加到末尾
+enum TranslateProvider
+{
+    TransProviderZhipu = 0,        // 智谱 GLM（默认，免费 Flash 模型，长期免费）
+    TransProviderBaidu = 1,        // 百度通用文本翻译（个人实名高级版 100 万字符/月）
+    TransProviderNiuTrans = 2,     // 小牛翻译 v2（每日免费 20 万字符）
+    TransProviderCustomOpenAI = 3, // 自定义 OpenAI 兼容接口（DeepSeek / 通义 / 本地 Ollama 等）
+    TransProviderCount = 4
+};
+
 struct Settings
 {
     // ---- 录制 ----
@@ -118,6 +128,31 @@ struct Settings
     int          shotAnnotColor = 0;     // 调色板索引
     int          shotAnnotWidth = 1;     // 线宽档位索引
 
+    // ---- 截图翻译（见 src/translate/translate.h）----
+    int          translateProvider   = TransProviderZhipu;  // TranslateProvider：默认智谱
+    // 目标语言用字符串键存（zh-Hans / zh-Hant / en / ja / ko），不受枚举插值规则影响
+    std::wstring translateTargetLang = L"zh-Hans";
+    // 系统 OCR 识别语言 tag（如 zh-Hans / en-US / ja）：空 = 默认中文优先退回用户语言
+    std::wstring ocrLangTag          = L"";
+    bool         transBaiduAdvanced  = false; // 百度已完成个人实名并切换为高级版（影响分段长度与限速间隔）
+
+    // API 密钥：内存与设置页编辑用明文，落盘 settings.json 时一律经 DPAPI 加密为 Base64
+    // （*KeyEnc 字段本身就是密文 Base64，settings.json 中绝不出现明文 Key）
+    std::wstring transZhipuKeyEnc;
+    std::wstring transZhipuModel     = L"glm-4.7-flash"; // 免费模型换代时可在设置页修改
+    std::wstring transBaiduAppId;                       // APP ID（非敏感标识，明文存）
+    std::wstring transBaiduKeyEnc;                      // 百度密钥（DPAPI 密文）
+    std::wstring transNiuAppId;                         // 小牛 AppId（明文）
+    std::wstring transNiuKeyEnc;                        // 小牛 APIKey（DPAPI 密文）
+    std::wstring transCustomUrl;                        // 自定义 OpenAI 兼容接口地址
+    std::wstring transCustomKeyEnc;                     // 自定义接口 Key（可空，如本地 Ollama）
+    std::wstring transCustomModel;                      // 自定义接口模型名
+
+    // 本地月度用量估算（仅统计本机成功的源文本字符数，跨月自动清零，不能替代云控制台账单）
+    std::wstring transUsageMonth;      // 形如 "2026-12"，空 = 未统计过
+    int          transUsageChars    = 0;    // 0..2000000000
+    int          transMonthlyLimitK = 0;    // 本地月度软上限（千字符，0 = 不限制）
+
     // ---- 快捷键 ----
     // 默认全部 Ctrl+Shift+字母：Ctrl+Alt+* 与大量 IDE / 输入法 / 显卡驱动工具冲突，
     // 而 Ctrl+Shift+字母在 Windows 上几乎没人注册成全局热键
@@ -126,6 +161,7 @@ struct Settings
     std::wstring hotkeyShow     = L"Ctrl+Shift+C";  // 显示主窗口
     std::wstring hotkeyPause    = L"Ctrl+Shift+P";  // 暂停 / 继续录制
     std::wstring hotkeyLongShot = L"Ctrl+Shift+L";  // 长截屏（滚动截图）
+    std::wstring hotkeyTranslate= L"Ctrl+Shift+T";  // 区域截屏翻译（新键，不参与旧默认迁移）
     // 快捷键方案的迁移版本：0/1 = 老的 Ctrl+Alt 默认值，2 = Ctrl+Shift。
     // 默认必须是 0：旧配置文件里根本没有这个键，读到的是成员默认值，
     // 写成 2 会让「老配置」被误判成「已迁移过」，Ctrl+Alt 那套默认值永远搬不过来。

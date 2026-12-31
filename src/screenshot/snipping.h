@@ -39,6 +39,7 @@ enum class SnipAction
     ShareQQ,      // 分享到 QQ
     Annotate,     // 进入标注编辑器（标注完成后再弹一次快捷操作栏）
     Pin,          // 贴图置顶：把选区图片做成一个置顶小窗浮在桌面上（可拖动/滚轮缩放/双击关闭）
+    Translate,    // 区域翻译：OCR + 云端翻译（参数只追加到末尾）
 };
 
 struct SnipSelection
@@ -82,10 +83,13 @@ struct SnipSelection
 //   而调用方的预览会话此时还开着——两个会话同时拍同一台显示器时后开的那个
 //   拿不到帧（表现为「一直等首帧」）。故引擎运行期间要先停预览、跑完再恢复。
 //   两个回调都可为 nullptr（区域录制等场景本来就没预览）。
+// autoTranslate = true（截屏翻译热键入口）时，选区一确认（松手/单击窗口）就直接返回
+//   SnipAction::Translate，由调用方走 OCR + 翻译流程，不弹操作栏再等用户点一次。
 bool RunSnipping(HINSTANCE hinst, const ImageBGRA& frame, SnipSelection& out,
                  bool windowPick, bool actionBar = false,
                  AnnotateStyle* annotStyle = nullptr, const RECT* srcRect = nullptr,
                  ID3D11Device* device = nullptr, int longShotFill = 0,
                  bool autoLongShot = false,
                  std::function<void()> suspendPreview = nullptr,
-                 std::function<void()> resumePreview = nullptr);
+                 std::function<void()> resumePreview = nullptr,
+                 bool autoTranslate = false);

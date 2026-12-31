@@ -9,7 +9,13 @@
 #include "core/hotkey.h"
 #include "core/autostart.h"
 #include "core/update.h"
+#include "translate/translate.h"
+#include "ocr/ocr.h"
 #include <windows.h>
+#include <shellapi.h>
+#include <vector>
+#include <string>
+#include <cstdlib>
 #include <mfapi.h>
 #include <shlobj_core.h>
 #include <shobjidl_core.h>
@@ -24,7 +30,7 @@ constexpr int   kPageCount = 3;
 const char* const kPageNames[kPageCount] = { "截屏", "录屏", "设置" };
 
 // 热键编辑缓冲（与设置页共用，SetHotkeyText 会同步实际生效值）
-constexpr int kHotkeyCount = 6;   // 截图 / 录制 / 显示 / 暂停 / 实时标注 / 长截屏
+constexpr int kHotkeyCount = 7;   // 截图 / 录制 / 显示 / 暂停 / 实时标注 / 长截屏 / 截图翻译
 char g_hkEdit[kHotkeyCount][64] = {};
 // 正在捕获按键的热键行（-1 = 无）。点「更改」后进入，捕获成功自动应用，
 // Esc/切页/再点取消。主循环据此吞掉 WM_HOTKEY，避免按到旧组合误触
@@ -35,6 +41,30 @@ void CopyToBuf(char* dst, size_t cap, const std::wstring& s)
     std::string utf8 = WideToUtf8Str(s);
     strncpy_s(dst, cap, utf8.c_str(), _TRUNCATE);
 }
+
+// ---- 截图翻译设置卡的输入缓冲（明文只在内存缓冲，落盘由 SyncTransBuffers 走 DPAPI）----
+constexpr size_t kKeyBufCap   = 512;
+constexpr size_t kSmallBufCap = 192;
+constexpr size_t kUrlBufCap   = 512;
+char g_zhipuKeyBuf[kKeyBufCap]     = {};
+char g_zhipuModelBuf[kSmallBufCap] = {};
+char g_baiduAppIdBuf[kSmallBufCap] = {};
+char g_baiduKeyBuf[kKeyBufCap]     = {};
+char g_niuAppIdBuf[kSmallBufCap]   = {};
+char g_niuKeyBuf[kKeyBufCap]       = {};
+char g_customUrlBuf[kUrlBufCap]    = {};
+char g_customKeyBuf[kKeyBufCap]    = {};
+char g_customModelBuf[kSmallBufCap] = {};
+char g_transLimitBuf[32]           = {};
+bool g_transBufInit = false;
+bool g_showSecret[4] = {};
+int  g_guideProvider = 0;
+bool g_openTransGuide = false;
+
+void LoadTransBuffers(const Settings& cfg);
+void SyncTransBuffers(Settings& cfg, bool save);
+void DrawTranslateCard(AppState& st, Settings& cfg);
+void DrawTranslateGuideModal(Settings& cfg);
 
 }   // namespace
 
@@ -89,11 +119,14 @@ void UiApp::Init(AppState* st, Settings* cfg, HWND ownerHwnd)
     ctx_.hotkeyDirty = &hotkeyDirty_;
 
     for (int i = 0; i < kHotkeyCount; ++i)
-        g_hkEdit[i][0] = '\0';   // 首次进入设置页时再从配置填充
+        g_hkEdit[i][0] = '\0';
+    g_transBufInit = false;   // 首次进入设置页时再从配置填充
 }
 
 void UiApp::Shutdown()
 {
+    if (cfg_ && g_transBufInit)
+        SyncTransBuffers(*cfg_, true);
     st_ = nullptr;
     cfg_ = nullptr;
     ctx_ = UiContext();
@@ -101,7 +134,8 @@ void UiApp::Shutdown()
 
 void UiApp::SetHotkeyText(const std::wstring& capture, const std::wstring& record,
                           const std::wstring& show, const std::wstring& pause,
-                          const std::wstring& annot, const std::wstring& longShot)
+                          const std::wstring& annot, const std::wstring& longShot,
+                          const std::wstring& translate)
 {
     ctx_.hotkeyCapture = capture;
     ctx_.hotkeyRecord = record;
@@ -109,12 +143,14 @@ void UiApp::SetHotkeyText(const std::wstring& capture, const std::wstring& recor
     ctx_.hotkeyPause = pause;
     ctx_.hotkeyAnnot = annot;
     ctx_.hotkeyLongShot = longShot;
+    ctx_.hotkeyTranslate = translate;
     CopyToBuf(g_hkEdit[0], sizeof(g_hkEdit[0]), capture);
     CopyToBuf(g_hkEdit[1], sizeof(g_hkEdit[1]), record);
     CopyToBuf(g_hkEdit[2], sizeof(g_hkEdit[2]), show);
     CopyToBuf(g_hkEdit[3], sizeof(g_hkEdit[3]), pause);
     CopyToBuf(g_hkEdit[4], sizeof(g_hkEdit[4]), annot);
     CopyToBuf(g_hkEdit[5], sizeof(g_hkEdit[5]), longShot);
+    CopyToBuf(g_hkEdit[6], sizeof(g_hkEdit[6]), translate);
 }
 
 bool UiApp::ConsumeHotkeyDirty()
@@ -129,7 +165,11 @@ void UiApp::SetPage(int page)
     if (page < 0 || page >= kPageCount)
         return;
     if (page != page_)
+    {
         g_hkCapturing = -1;   // 切页作废未完成的按键捕获（否则热键被一直吞掉）
+        if (page_ == 2 && cfg_ && g_transBufInit)
+            SyncTransBuffers(*cfg_, true);
+    }
     page_ = page;
     if (cfg_)
         cfg_->lastPage = page;
@@ -598,6 +638,7 @@ bool ApplyAllHotkeys(const UiContext& ctx)
     std::wstring* dst[kHotkeyCount] = {
         &cfg.hotkeyCapture, &cfg.hotkeyRecord, &cfg.hotkeyShow,
         &cfg.hotkeyPause,   &cfg.hotkeyAnnot,  &cfg.hotkeyLongShot,
+        &cfg.hotkeyTranslate,
     };
     std::wstring texts[kHotkeyCount];
     for (int i = 0; i < kHotkeyCount; ++i)
@@ -678,6 +719,469 @@ void PollHotkeyCapture(const UiContext& ctx, int row)
     ApplyAllHotkeys(ctx);   // 成功则 toast「已保存…」，失败（别行非法）弹格式说明
 }
 
+// ---------------------------------------------------------------------------
+// 设置页：截图翻译卡片 + 「?」申请教程模态弹窗
+// ---------------------------------------------------------------------------
+std::wstring TrimTransStr(std::wstring s)
+{
+    const size_t b = s.find_first_not_of(L" \t\r\n");
+    if (b == std::wstring::npos)
+        return L"";
+    const size_t e = s.find_last_not_of(L" \t\r\n");
+    return s.substr(b, e - b + 1);
+}
+
+std::wstring SafeEncryptOrKeep(const std::wstring& plain, const std::wstring& oldEnc)
+{
+    if (plain.empty())
+        return L"";
+    const std::wstring enc = ProtectSecretB64(plain);
+    return enc.empty() ? oldEnc : enc;
+}
+
+void LoadTransBuffers(const Settings& cfg)
+{
+    CopyToBuf(g_zhipuKeyBuf, sizeof(g_zhipuKeyBuf), UnprotectSecretB64(cfg.transZhipuKeyEnc));
+    CopyToBuf(g_zhipuModelBuf, sizeof(g_zhipuModelBuf), cfg.transZhipuModel);
+    CopyToBuf(g_baiduAppIdBuf, sizeof(g_baiduAppIdBuf), cfg.transBaiduAppId);
+    CopyToBuf(g_baiduKeyBuf, sizeof(g_baiduKeyBuf), UnprotectSecretB64(cfg.transBaiduKeyEnc));
+    CopyToBuf(g_niuAppIdBuf, sizeof(g_niuAppIdBuf), cfg.transNiuAppId);
+    CopyToBuf(g_niuKeyBuf, sizeof(g_niuKeyBuf), UnprotectSecretB64(cfg.transNiuKeyEnc));
+    CopyToBuf(g_customUrlBuf, sizeof(g_customUrlBuf), cfg.transCustomUrl);
+    CopyToBuf(g_customKeyBuf, sizeof(g_customKeyBuf), UnprotectSecretB64(cfg.transCustomKeyEnc));
+    CopyToBuf(g_customModelBuf, sizeof(g_customModelBuf), cfg.transCustomModel);
+    snprintf(g_transLimitBuf, sizeof(g_transLimitBuf), "%d", cfg.transMonthlyLimitK);
+}
+
+void SyncTransBuffers(Settings& cfg, bool save)
+{
+    cfg.transZhipuKeyEnc  = SafeEncryptOrKeep(TrimTransStr(Utf8ToWide(g_zhipuKeyBuf)), cfg.transZhipuKeyEnc);
+    cfg.transZhipuModel   = TrimTransStr(Utf8ToWide(g_zhipuModelBuf));
+    if (cfg.transZhipuModel.empty()) cfg.transZhipuModel = L"glm-4.7-flash";
+    cfg.transBaiduAppId   = TrimTransStr(Utf8ToWide(g_baiduAppIdBuf));
+    cfg.transBaiduKeyEnc  = SafeEncryptOrKeep(TrimTransStr(Utf8ToWide(g_baiduKeyBuf)), cfg.transBaiduKeyEnc);
+    cfg.transNiuAppId     = TrimTransStr(Utf8ToWide(g_niuAppIdBuf));
+    cfg.transNiuKeyEnc    = SafeEncryptOrKeep(TrimTransStr(Utf8ToWide(g_niuKeyBuf)), cfg.transNiuKeyEnc);
+    cfg.transCustomUrl    = TrimTransStr(Utf8ToWide(g_customUrlBuf));
+    cfg.transCustomKeyEnc = SafeEncryptOrKeep(TrimTransStr(Utf8ToWide(g_customKeyBuf)), cfg.transCustomKeyEnc);
+    cfg.transCustomModel  = TrimTransStr(Utf8ToWide(g_customModelBuf));
+    if (save)
+        SaveSettings(cfg);
+}
+
+bool SecretInputRow(const char* id, const char* label, float labelW,
+                    char* buf, size_t cap, bool& showSecret, bool* commitOut = nullptr)
+{
+    ImGui::PushID(id);
+    FieldLabel(label, labelW);
+    const float btnW = 64.0f;
+    const float avail = ImGui::GetContentRegionAvail().x;
+    float inputW = avail - btnW - ImGui::GetStyle().ItemSpacing.x - Control::EdgeInset;
+    if (inputW < 80.0f) inputW = 80.0f;
+    ImGui::SetNextItemWidth(inputW);
+    const ImGuiInputTextFlags flags = showSecret ? ImGuiInputTextFlags_None
+                                                : ImGuiInputTextFlags_Password;
+    const bool edited = ImGui::InputText("##sec", buf, cap, flags);
+    const bool commit = ImGui::IsItemDeactivatedAfterEdit();
+    if (commitOut) *commitOut = commit;
+    ImGui::SameLine(0.0f, Space::Sm);
+    if (SecondaryButton("show_btn", showSecret ? "隐藏" : "显示",
+                        ImVec2(btnW, ImGui::GetFrameHeight())))
+        showSecret = !showSecret;
+    ImGui::PopID();
+    return edited;
+}
+
+bool PlainInputRow(const char* id, const char* label, float labelW,
+                   char* buf, size_t cap, bool* commitOut = nullptr,
+                   ImGuiInputTextFlags extraFlags = ImGuiInputTextFlags_None)
+{
+    ImGui::PushID(id);
+    FieldLabel(label, labelW);
+    ImGui::SetNextItemWidth(ImGui::GetContentRegionAvail().x - Control::EdgeInset);
+    const bool edited = ImGui::InputText("##plain", buf, cap, extraFlags);
+    if (commitOut) *commitOut = ImGui::IsItemDeactivatedAfterEdit();
+    ImGui::PopID();
+    return edited;
+}
+
+struct GuideInfo
+{
+    const char* title;
+    const char* siteUrl;
+    const char* quotaText;
+    std::vector<std::string> steps;
+    const char* tipsText;
+};
+
+const GuideInfo& GetGuideFor(int provider)
+{
+    static const GuideInfo guides[TransProviderCount] = {
+        {
+            "智谱 GLM 免费 API 申请指南",
+            "https://open.bigmodel.cn/",
+            "免费政策：免费模型 glm-4.7-flash 0 元调用，不按字符计费、每月不限总量（仅限制调用频率，约 1 并发）。翻译质量是几家里最好的，长期免费。需要实名认证，但不需要绑银行卡。",
+            {
+                "1. 打开智谱开放平台 https://open.bigmodel.cn/ ，用手机号注册或登录。",
+                "2. 按提示完成「个人实名认证」（身份证或人脸核验即可，无需绑定银行卡；免费模型必须实名后才可调）。",
+                "3. 进入右上角「控制台」（个人中心），在左侧找到「API Key 管理」。直达网址：https://bigmodel.cn/usercenter/proj-mgmt/apikeys",
+                "4. 点击「创建新的 API Key」，名字随意（如 Capture），创建后复制那串 Key（形如 xxxx.xxxx）。",
+                "5. 回到本软件设置页，选择「智谱 GLM」，把 Key 粘贴进「API Key」框；模型名保持默认 glm-4.7-flash。",
+                "6. 点下方「测试翻译」按钮，看到绿色「测试成功」就可以去框选翻译了。",
+            },
+            "注意：免费模型会不定期换代（例如上一代 glm-4.5-flash 已于 2026-01 下线并自动路由到 glm-4.7-flash）。若以后遇到「模型不存在」，把「模型名」改成智谱当前免费的 Flash 型号即可。弹窗报错提示限流（1302/429）时稍等几秒再试。"
+        },
+        {
+            "百度翻译 API 申请指南",
+            "https://api.fanyi.baidu.com/",
+            "免费政策：标准版每月仅免 5 万字符（QPS=1、单次上限 1000 字符）；完成个人实名认证后切换为「高级版」，每月免 100 万字符（QPS=10、单次上限 6000 字符）。超出免费额度若账户有余额会按 49 元/百万字符扣费，建议配合下方月度上限使用。",
+            {
+                "1. 打开百度翻译开放平台 https://api.fanyi.baidu.com/ ，登录百度账号，点「管理控制台」。",
+                "2. 开发者类型选「个人开发者」，填基本资料提交（即刻开通），再按引导完成「个人实名认证」（身份证信息即可，不需要绑银行卡）。",
+                "3. 在产品服务/开通服务里找到「通用文本翻译」并开通；开通后在控制台顶部的版本下拉里，把「标准版」切换为「高级版」（个人认证后可切）。",
+                "4. 在控制台页面底部的「申请信息」区域，复制 APP ID 和 密钥（注意不是百度智能云里的 AccessKey）。",
+                "5. 回到本软件选「百度翻译」，分别填入 APP ID 与密钥；若你已在百度控制台切到高级版，勾选「已是高级版」。",
+                "6. 点「测试翻译」确认成功。",
+            },
+            "注意：没切高级版前请务必不要勾「已是高级版」，否则软件按 QPS=10 发请求会触发百度 54003 频率超限。若报 54004（余额不足），说明超出当月免费额度或欠费，请去百度控制台查看用量与版本。"
+        },
+        {
+            "小牛翻译 API 申请指南",
+            "https://niutrans.com/",
+            "免费政策：每天免费赠送 100 积分（可翻译约 20 万字符），每天自动重置、长期有效；按天计算对截图翻译非常够用。未充值账户在免费额度用完后只会报错不会扣现金。",
+            {
+                "1. 打开小牛翻译云平台 https://niutrans.com/ ，注册账号并登录。",
+                "2. 进入「控制台」，按提示完成实名认证（以平台当前要求为准）。",
+                "3. 在左侧菜单点击「API 应用」，在列表里找到「文本 API」，点击「开通」按钮（是「文本 API」，不要开通成别的文档/语音接口）。",
+                "4. 开通后在该「文本 API」应用的详情里，可以看到 APPID 和 API-KEY。",
+                "5. 回到本软件选「小牛翻译」，把 APPID 填进「AppId」框、API-KEY 填进「APIKey」框（不要填反）。",
+                "6. 点「测试翻译」确认通过。",
+            },
+            "注意：v2 接口的鉴权与 timestamp（毫秒时间戳）强相关，若遇到偶发鉴权报错请先重试一次；若持续报 20001/21000 鉴权失败，多半是 AppId 与 APIKey 填错或未开通「文本 API」。"
+        },
+        {
+            "自定义 OpenAI 兼容接口配置指南",
+            "https://ollama.com/",
+            "说明：这是一套通用通道（OpenAI /chat/completions 兼容格式），填什么服务由你决定，费用/免费政策取决于该服务方本身。",
+            {
+                "【方式一：本地 Ollama（完全免费、离线）】",
+                "1. 官网 https://ollama.com/ 下载安装 Ollama 并启动（安装后后台自动运行，或命令行执行 ollama serve）。",
+                "2. 用命令行拉一个模型，例如：ollama pull qwen2.5:7b 。",
+                "3. 本软件接口地址填：http://127.0.0.1:11434/v1 （只填到 /v1 会自动补上 /chat/completions）；模型名填 qwen2.5:7b；API Key 留空即可。",
+                "【方式二：在线大模型平台（DeepSeek 等，按平台自身计费）】",
+                "1. 去对应平台（如 DeepSeek 开放平台 https://platform.deepseek.com/ ）注册并创建 API Key。",
+                "2. 接口地址填平台文档的 chat completions 完整地址（DeepSeek：https://api.deepseek.com/chat/completions ；阿里百炼：https://dashscope.aliyuncs.com/compatible-mode/v1 ）。",
+                "3. 模型名按平台要求填（如 deepseek-chat），API Key 粘贴你申请的 Key。",
+            },
+            "注意：本地 Ollama 走 http 本机回环不经过外网；若连接失败（12029）请确认 Ollama 客户端正在运行且模型已 pull 完成。"
+        },
+    };
+    if (provider < 0 || provider >= TransProviderCount)
+        provider = 0;
+    return guides[provider];
+}
+
+void DrawTranslateGuideModal(Settings& cfg)
+{
+    if (g_openTransGuide)
+    {
+        g_guideProvider = cfg.translateProvider;
+        ImGui::OpenPopup("翻译 API 申请指南");
+        g_openTransGuide = false;
+    }
+
+    const float dispW = ImGui::GetIO().DisplaySize.x;
+    const float dispH = ImGui::GetIO().DisplaySize.y;
+    float maxW = dispW * 0.86f;
+    if (maxW > 640.0f) maxW = 640.0f;
+    float minW = maxW < 440.0f ? maxW : 440.0f;
+    ImGui::SetNextWindowSizeConstraints(ImVec2(minW, 0.0f), ImVec2(maxW, dispH * 0.86f));
+
+    if (!ImGui::BeginPopupModal("翻译 API 申请指南", nullptr, ImGuiWindowFlags_AlwaysAutoResize))
+        return;
+
+    const GuideInfo& g = GetGuideFor(g_guideProvider);
+    PushFontSlot(FontTitle);
+    ImGui::TextUnformatted(g.title);
+    PopFontSlot();
+
+    const float wrapW = ImGui::GetContentRegionAvail().x;
+    const float wrapX = ImGui::GetCursorPos().x + wrapW;
+    ImGui::PushTextWrapPos(wrapX);
+
+    ImGui::TextColored(Pal::Success(), "%s", "免费额度说明");
+    ImGui::TextUnformatted(g.quotaText);
+    ImGui::Spacing();
+    ImGui::TextColored(Pal::Accent(), "%s", "申请与填写步骤");
+    for (const auto& s : g.steps)
+    {
+        ImGui::TextUnformatted(s.c_str());
+        ImGui::Dummy(ImVec2(0.0f, 2.0f));
+    }
+    ImGui::Spacing();
+    ImGui::PushStyleColor(ImGuiCol_Text, Pal::Warning());
+    ImGui::TextUnformatted(g.tipsText);
+    ImGui::PopStyleColor();
+
+    ImGui::PopTextWrapPos();
+
+    ImGui::Dummy(ImVec2(0.0f, Space::Md));
+    ImGui::Separator();
+    ImGui::Dummy(ImVec2(0.0f, Space::Sm));
+
+    if (SecondaryButton("guide_open", "打开申请网站",
+                        ImVec2(140.0f, Control::Button)))
+    {
+        ShellExecuteW(nullptr, L"open", Utf8ToWide(g.siteUrl).c_str(),
+                      nullptr, nullptr, SW_SHOWNORMAL);
+    }
+    ImGui::SameLine(0.0f, Space::Sm);
+    if (SecondaryButton("guide_copy", "复制网址",
+                        ImVec2(110.0f, Control::Button)))
+    {
+        ImGui::SetClipboardText(g.siteUrl);
+    }
+    ImGui::SameLine(0.0f, Space::Sm);
+    if (SecondaryButton("guide_close", "我知道了",
+                        ImVec2(110.0f, Control::Button)))
+    {
+        ImGui::CloseCurrentPopup();
+    }
+
+    ImGui::EndPopup();
+}
+
+void DrawTranslateCard(AppState& st, Settings& cfg)
+{
+    if (!g_transBufInit)
+    {
+        LoadTransBuffers(cfg);
+        g_transBufInit = true;
+    }
+
+    PushCardStyle(Control::CardPad);
+    ImGui::BeginChild("trans_card", ImVec2(0.0f, 0.0f),
+                      ImGuiChildFlags_Borders | ImGuiChildFlags_AutoResizeY);
+    PopCardStyle();
+
+    SectionTitle("截图翻译");
+
+    const char* labels[] = { "服务商", "OCR 识别语言", "目标语言", "月度上限" };
+    const float labelW = MeasureLabelColumn(labels, 4);
+
+    const char* provItems[TransProviderCount] = {
+        "智谱 GLM（免费，推荐）", "百度翻译", "小牛翻译", "自定义 OpenAI 兼容"
+    };
+    const float rowAvail = ImGui::GetContentRegionAvail().x;
+    const float qBtnW = 32.0f;
+    float comboW = rowAvail - labelW - qBtnW - ImGui::GetStyle().ItemSpacing.x - Control::EdgeInset;
+    if (comboW < 120.0f) comboW = 120.0f;
+    if (ComboRow("trans_provider", "服务商", labelW, provItems, TransProviderCount,
+                 &cfg.translateProvider, comboW))
+    {
+        SyncTransBuffers(cfg, true);
+        st.transTestText.clear();
+    }
+    ImGui::SameLine(0.0f, Space::Sm);
+    if (SecondaryButton("trans_prov_q", "?", ImVec2(qBtnW, ImGui::GetFrameHeight())))
+        g_openTransGuide = true;
+    HintText("不知道选哪个就用默认的「智谱 GLM」：免费大模型、长期免费；选好服务商后点右边的「?」查看对应申请网址与步骤");
+
+    if (cfg.translateProvider == TransProviderZhipu)
+    {
+        bool commit = false;
+        if (SecretInputRow("z_key", "API Key", labelW, g_zhipuKeyBuf, sizeof(g_zhipuKeyBuf),
+                           g_showSecret[0], &commit) || commit)
+            SyncTransBuffers(cfg, commit);
+        commit = false;
+        if (PlainInputRow("z_model", "模型名", labelW, g_zhipuModelBuf, sizeof(g_zhipuModelBuf), &commit) || commit)
+            SyncTransBuffers(cfg, commit);
+        HintText("免费模型默认 glm-4.7-flash；Key 默认星号隐藏，点「显示」可核对粘贴内容");
+    }
+    else if (cfg.translateProvider == TransProviderBaidu)
+    {
+        bool commit = false;
+        if (PlainInputRow("b_id", "APP ID", labelW, g_baiduAppIdBuf, sizeof(g_baiduAppIdBuf), &commit) || commit)
+            SyncTransBuffers(cfg, commit);
+        commit = false;
+        if (SecretInputRow("b_key", "密钥", labelW, g_baiduKeyBuf, sizeof(g_baiduKeyBuf),
+                           g_showSecret[1], &commit) || commit)
+            SyncTransBuffers(cfg, commit);
+        if (ToggleRow("b_adv", "已是高级版（已完成个人实名认证）", &cfg.transBaiduAdvanced))
+        {
+            SyncTransBuffers(cfg, true);
+        }
+        if (cfg.transBaiduAdvanced)
+            HintText("高级版：每月免 100 万字符，单次 6000 字符、QPS=10（软件自动按快速档位分段请求）");
+        else
+            HintText("标准版：每月仅免 5 万字符、单次 1000 字符、QPS=1（软件自动按 900 字符分段并限速，长文本会稍慢）");
+    }
+    else if (cfg.translateProvider == TransProviderNiuTrans)
+    {
+        bool commit = false;
+        if (PlainInputRow("n_id", "AppId", labelW, g_niuAppIdBuf, sizeof(g_niuAppIdBuf), &commit) || commit)
+            SyncTransBuffers(cfg, commit);
+        commit = false;
+        if (SecretInputRow("n_key", "APIKey", labelW, g_niuKeyBuf, sizeof(g_niuKeyBuf),
+                           g_showSecret[2], &commit) || commit)
+            SyncTransBuffers(cfg, commit);
+        HintText("每日免费 20 万字符按天重置；从控制台「API 应用 → 文本 API」里复制 AppId 与 APIKey");
+    }
+    else
+    {
+        bool commit = false;
+        if (PlainInputRow("c_url", "接口地址", labelW, g_customUrlBuf, sizeof(g_customUrlBuf), &commit) || commit)
+            SyncTransBuffers(cfg, commit);
+        commit = false;
+        if (SecretInputRow("c_key", "API Key", labelW, g_customKeyBuf, sizeof(g_customKeyBuf),
+                           g_showSecret[3], &commit) || commit)
+            SyncTransBuffers(cfg, commit);
+        commit = false;
+        if (PlainInputRow("c_model", "模型名", labelW, g_customModelBuf, sizeof(g_customModelBuf), &commit) || commit)
+            SyncTransBuffers(cfg, commit);
+        HintText("填完整 chat/completions 地址，或只填到 /v1（自动补全）；本地 Ollama 地址填 http://127.0.0.1:11434/v1 且 Key 留空");
+    }
+
+    const wchar_t* targetCodes[] = { L"zh-Hans", L"zh-Hant", L"en", L"ja", L"ko" };
+    const char* targetItems[] = { "简体中文", "繁体中文", "英语", "日语", "韩语" };
+    int curTarget = 0;
+    for (int i = 0; i < 5; ++i)
+        if (cfg.translateTargetLang == targetCodes[i])
+            curTarget = i;
+    if (ComboRow("trans_target", "目标语言", labelW, targetItems, 5, &curTarget))
+    {
+        cfg.translateTargetLang = targetCodes[curTarget];
+        SaveSettings(cfg);
+    }
+
+    std::vector<std::wstring> tags;
+    std::vector<std::string> labelsUtf8;
+    tags.push_back(L"");
+    labelsUtf8.push_back("自动 / 默认（中文优先，未装中文则跟随系统）");
+    for (const auto& t : GetInstalledOcrLanguageTags())
+    {
+        tags.push_back(t);
+        std::string friendly;
+        if (t.rfind(L"zh-Hans", 0) == 0) friendly = "中文（简体）";
+        else if (t.rfind(L"zh-Hant", 0) == 0) friendly = "中文（繁体）";
+        else if (t.rfind(L"en", 0) == 0) friendly = "英语";
+        else if (t.rfind(L"ja", 0) == 0) friendly = "日语";
+        else if (t.rfind(L"ko", 0) == 0) friendly = "韩语";
+        else friendly = WideToUtf8Str(t);
+        const std::string tag8 = WideToUtf8Str(t);
+        if (friendly.find(tag8) == std::string::npos)
+            friendly += " (" + tag8 + ")";
+        labelsUtf8.push_back(friendly);
+    }
+    int curOcr = 0;
+    bool foundOcr = false;
+    for (size_t i = 0; i < tags.size(); ++i)
+    {
+        if (tags[i] == cfg.ocrLangTag)
+        {
+            curOcr = (int)i;
+            foundOcr = true;
+            break;
+        }
+    }
+    if (!foundOcr && !cfg.ocrLangTag.empty())
+    {
+        tags.push_back(cfg.ocrLangTag);
+        labelsUtf8.push_back("(当前设置的语言包未安装) " + WideToUtf8Str(cfg.ocrLangTag));
+        curOcr = (int)tags.size() - 1;
+    }
+    std::vector<const char*> itemPtrs;
+    for (const auto& s : labelsUtf8)
+        itemPtrs.push_back(s.c_str());
+    if (ComboRow("trans_ocr_lang", "OCR 识别语言", labelW, itemPtrs.data(),
+                 (int)itemPtrs.size(), &curOcr))
+    {
+        if (curOcr >= 0 && curOcr < (int)tags.size())
+            cfg.ocrLangTag = tags[curOcr];
+        SaveSettings(cfg);
+    }
+    HintText("文字识别与截图翻译共用此项；翻英文/日文截图请对应选英语/日语（下拉只列本机已装 OCR 语言包）");
+
+    bool commitLimit = false;
+    if (PlainInputRow("t_limit", "月度上限", labelW, g_transLimitBuf, sizeof(g_transLimitBuf),
+                      &commitLimit, ImGuiInputTextFlags_CharsDecimal) || commitLimit)
+    {
+        long v = strtol(g_transLimitBuf, nullptr, 10);
+        if (v < 0) v = 0;
+        if (v > 1000000) v = 1000000;
+        cfg.transMonthlyLimitK = (int)v;
+        if (commitLimit)
+        {
+            snprintf(g_transLimitBuf, sizeof(g_transLimitBuf), "%d", (int)v);
+            SaveSettings(cfg);
+        }
+    }
+    long long usedChars = 0;
+    {
+        SYSTEMTIME stNow{};
+        GetLocalTime(&stNow);
+        char mbuf[16]{};
+        snprintf(mbuf, sizeof(mbuf), "%04d-%02d", (int)stNow.wYear, (int)stNow.wMonth);
+        if (WideToUtf8Str(cfg.transUsageMonth) == mbuf)
+            usedChars = cfg.transUsageChars;
+    }
+    char usageLine[256]{};
+    snprintf(usageLine, sizeof(usageLine),
+             "单位：千字符（填 0 表示不限制）。本月本机累计估算已用 %lld 字符（仅统计本机成功请求，实际账单以云控制台为准）",
+             usedChars);
+    HintText(usageLine);
+
+    ImGui::Dummy(ImVec2(0.0f, Space::Xs));
+    if (SecondaryButton("trans_save_btn", "保存配置", ImVec2(110.0f, Control::Button)))
+    {
+        SyncTransBuffers(cfg, true);
+        st.SetToast(L"翻译配置已保存（密钥已加密存储）");
+    }
+    ImGui::SameLine(0.0f, Space::Sm);
+    if (SecondaryButton("trans_test_btn", "测试翻译", ImVec2(110.0f, Control::Button)))
+    {
+        SyncTransBuffers(cfg, true);
+        std::wstring verr;
+        if (!ValidateTranslateConfig(cfg, verr))
+        {
+            st.transTestText = verr;
+            st.transTestOk = false;
+        }
+        else if (TranslateBusy())
+        {
+            st.transTestText = L"当前有翻译任务正在进行，请等它完成后再测试。";
+            st.transTestOk = false;
+        }
+        else if (StartTranslateTest(cfg))
+        {
+            st.transTestText = L"正在请求翻译接口进行测试，请稍候…";
+            st.transTestOk = false;
+        }
+        else
+        {
+            st.transTestText = L"测试任务启动失败，请查看日志或稍后重试。";
+            st.transTestOk = false;
+        }
+    }
+    HintText("测试按钮会直接翻译一句固定测试句，用来验证 Key、实名与接口是否可用；会自动保存上方填写内容");
+
+    if (!st.transTestText.empty())
+    {
+        ImVec4 col = st.transTestOk ? Pal::Success() : Pal::Danger();
+        if (!st.transTestOk && st.transTestText.rfind(L"正在", 0) == 0)
+            col = Pal::Warning();
+        const float wrapX = ImGui::GetCursorPos().x + ImGui::GetContentRegionAvail().x;
+        ImGui::PushTextWrapPos(wrapX);
+        ImGui::TextColored(col, "%s", WideToUtf8Str(st.transTestText).c_str());
+        ImGui::PopTextWrapPos();
+    }
+
+    ImGui::EndChild();
+
+    ImGui::Dummy(ImVec2(0.0f, Space::Sm));
+    DrawTranslateGuideModal(cfg);
+}
+
 void DrawSettingsPage(const UiContext& ctx)
 {
     Settings& cfg = *ctx.cfg;
@@ -691,6 +1195,7 @@ void DrawSettingsPage(const UiContext& ctx)
         CopyToBuf(g_hkEdit[3], sizeof(g_hkEdit[3]), cfg.hotkeyPause);
         CopyToBuf(g_hkEdit[4], sizeof(g_hkEdit[4]), cfg.hotkeyAnnot);
         CopyToBuf(g_hkEdit[5], sizeof(g_hkEdit[5]), cfg.hotkeyLongShot);
+        CopyToBuf(g_hkEdit[6], sizeof(g_hkEdit[6]), cfg.hotkeyTranslate);
     }
 
     PageTitle("设置", "全局快捷键在窗口隐藏时依然生效；与应用冲突时会自动回退");
@@ -729,6 +1234,7 @@ void DrawSettingsPage(const UiContext& ctx)
         { "暂停 / 继续录制", "仅在录制中有效",       ctx.hotkeyPause.c_str(),   g_hkEdit[3] },
         { "实时标注", "录制中显示/隐藏屏幕标注层", ctx.hotkeyAnnot.c_str(),   g_hkEdit[4] },
         { "长截屏", "滚动截取整个页面（自动滚动）", ctx.hotkeyLongShot.c_str(), g_hkEdit[5] },
+        { "截图翻译", "框选松手即自动识别并翻译（需配置下方翻译 API）", ctx.hotkeyTranslate.c_str(), g_hkEdit[6] },
     };
 
     for (int i = 0; i < kHotkeyCount; ++i)
@@ -825,6 +1331,10 @@ void DrawSettingsPage(const UiContext& ctx)
         else if (!RevealInExplorer(dir + L"\\" + file))
             st.errPopup = "无法打开配置目录";
     }
+
+    // ================= 截图翻译 =================
+    ImGui::Dummy(ImVec2(0.0f, Space::Sm));
+    DrawTranslateCard(st, cfg);
 
     // ================= 通用 =================
     // 卡片高度按内容行数累加（标题 + 开关行 + 说明），避免写死被 DPI/字号放大撑爆

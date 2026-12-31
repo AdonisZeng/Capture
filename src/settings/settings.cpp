@@ -249,6 +249,16 @@ void FillDefaults(Settings& s)
     if (s.hotkeyPause.empty())    s.hotkeyPause    = L"Ctrl+Shift+P";
     if (s.hotkeyAnnot.empty())    s.hotkeyAnnot    = L"Ctrl+Shift+A";
     if (s.hotkeyLongShot.empty()) s.hotkeyLongShot = L"Ctrl+Shift+L";
+    if (s.hotkeyTranslate.empty()) s.hotkeyTranslate = L"Ctrl+Shift+T";
+    ClampInt(s.translateProvider, 0, TransProviderCount - 1, TransProviderZhipu);
+    if (s.translateTargetLang != L"zh-Hans" && s.translateTargetLang != L"zh-Hant" &&
+        s.translateTargetLang != L"en" && s.translateTargetLang != L"ja" &&
+        s.translateTargetLang != L"ko")
+        s.translateTargetLang = L"zh-Hans";
+    if (s.transZhipuModel.empty())
+        s.transZhipuModel = L"glm-4.7-flash";
+    ClampInt(s.transUsageChars, 0, 2000000000, 0);
+    ClampInt(s.transMonthlyLimitK, 0, 1000000, 0);
     ClampInt(s.fps, 15, 120, 60);
     ClampInt(s.recResolution, 0, RecResCount - 1, RecResNative);
     ClampInt(s.bitrateMbps, 0, 200, 0);
@@ -392,6 +402,19 @@ bool LoadSettings(Settings& s)
             else if (key == "hotkeyPause")   s.hotkeyPause   = wv;
             else if (key == "hotkeyAnnot")   s.hotkeyAnnot   = wv;
             else if (key == "hotkeyLongShot") s.hotkeyLongShot = wv;
+            else if (key == "hotkeyTranslate") s.hotkeyTranslate = wv;
+            else if (key == "translateTargetLang") s.translateTargetLang = wv;
+            else if (key == "ocrLangTag")     s.ocrLangTag     = wv;
+            else if (key == "transZhipuKeyEnc") s.transZhipuKeyEnc = wv;
+            else if (key == "transZhipuModel") s.transZhipuModel = wv;
+            else if (key == "transBaiduAppId") s.transBaiduAppId = wv;
+            else if (key == "transBaiduKeyEnc") s.transBaiduKeyEnc = wv;
+            else if (key == "transNiuAppId")   s.transNiuAppId  = wv;
+            else if (key == "transNiuKeyEnc")  s.transNiuKeyEnc = wv;
+            else if (key == "transCustomUrl")  s.transCustomUrl = wv;
+            else if (key == "transCustomKeyEnc") s.transCustomKeyEnc = wv;
+            else if (key == "transCustomModel") s.transCustomModel = wv;
+            else if (key == "transUsageMonth") s.transUsageMonth = wv;
             else if (key == "sysAudioDevice") s.sysAudioDevice = wv;
             else if (key == "micDevice")     s.micDevice     = wv;
             else if (key == "captureMonitorDevice") s.captureMonitorDevice = wv;
@@ -415,6 +438,10 @@ bool LoadSettings(Settings& s)
             else if (key == "shotAnnotColor") s.shotAnnotColor = atoi(val.c_str());
             else if (key == "shotAnnotWidth") s.shotAnnotWidth = atoi(val.c_str());
             else if (key == "longShotFill")  s.longShotFill  = atoi(val.c_str());
+            else if (key == "translateProvider") s.translateProvider = atoi(val.c_str());
+            else if (key == "transBaiduAdvanced") s.transBaiduAdvanced = (val == "true");
+            else if (key == "transUsageChars") s.transUsageChars = atoi(val.c_str());
+            else if (key == "transMonthlyLimitK") s.transMonthlyLimitK = atoi(val.c_str());
             else if (key == "windowW")       s.windowW      = atoi(val.c_str());
             else if (key == "windowH")       s.windowH      = atoi(val.c_str());
             else if (key == "updateLastCheck") s.updateLastCheck = _strtoi64(val.c_str(), nullptr, 10);
@@ -531,6 +558,23 @@ bool SaveSettings(const Settings& s)
     fprintf(f, "  \"shotAnnotColor\": %d,\n",   s.shotAnnotColor);
     fprintf(f, "  \"shotAnnotWidth\": %d,\n",   s.shotAnnotWidth);
     fprintf(f, "  \"longShotFill\": %d,\n",     s.longShotFill);
+    fprintf(f, "  \"hotkeyTranslate\": \"%s\",\n", JsonEscape(s.hotkeyTranslate).c_str());
+    fprintf(f, "  \"translateProvider\": %d,\n", s.translateProvider);
+    fprintf(f, "  \"translateTargetLang\": \"%s\",\n", JsonEscape(s.translateTargetLang).c_str());
+    fprintf(f, "  \"ocrLangTag\": \"%s\",\n", JsonEscape(s.ocrLangTag).c_str());
+    fprintf(f, "  \"transBaiduAdvanced\": %s,\n", s.transBaiduAdvanced ? "true" : "false");
+    fprintf(f, "  \"transZhipuKeyEnc\": \"%s\",\n", JsonEscape(s.transZhipuKeyEnc).c_str());
+    fprintf(f, "  \"transZhipuModel\": \"%s\",\n", JsonEscape(s.transZhipuModel).c_str());
+    fprintf(f, "  \"transBaiduAppId\": \"%s\",\n", JsonEscape(s.transBaiduAppId).c_str());
+    fprintf(f, "  \"transBaiduKeyEnc\": \"%s\",\n", JsonEscape(s.transBaiduKeyEnc).c_str());
+    fprintf(f, "  \"transNiuAppId\": \"%s\",\n", JsonEscape(s.transNiuAppId).c_str());
+    fprintf(f, "  \"transNiuKeyEnc\": \"%s\",\n", JsonEscape(s.transNiuKeyEnc).c_str());
+    fprintf(f, "  \"transCustomUrl\": \"%s\",\n", JsonEscape(s.transCustomUrl).c_str());
+    fprintf(f, "  \"transCustomKeyEnc\": \"%s\",\n", JsonEscape(s.transCustomKeyEnc).c_str());
+    fprintf(f, "  \"transCustomModel\": \"%s\",\n", JsonEscape(s.transCustomModel).c_str());
+    fprintf(f, "  \"transUsageMonth\": \"%s\",\n", JsonEscape(s.transUsageMonth).c_str());
+    fprintf(f, "  \"transUsageChars\": %d,\n", s.transUsageChars);
+    fprintf(f, "  \"transMonthlyLimitK\": %d,\n", s.transMonthlyLimitK);
     fprintf(f, "  \"lastPage\": %d,\n",         s.lastPage);
     fprintf(f, "  \"autoStart\": %s,\n",        s.autoStart ? "true" : "false");
     fprintf(f, "  \"darkMode\": %s,\n",         s.darkMode ? "true" : "false");

@@ -68,6 +68,9 @@ struct AppState
     // 长截屏（滚动截图）：与 wantShot 走同一条「隐藏主窗口 → 等新帧 → 框选」流程，
     // 区别只在框选里自动选中「长截屏」动作（见 main.cpp 的 DoShot(bool)）
     bool wantLongShot    = false;
+    // 区域截屏翻译（Ctrl+Shift+T 或按钮）：走「隐藏主窗口 -> 等新帧 -> 框选」流程，
+    // 框选松手确认后自动执行 OCR + 云端翻译（见 main.cpp 的 DoShot）
+    bool wantTranslate   = false;
     bool wantShowWindow  = false;
     bool wantSettingsPage = false;
     bool wantQuit        = false;
@@ -94,6 +97,10 @@ struct AppState
     std::wstring      wantExportGifSrc;            // 指定源 MP4 导出：UI 填路径，主循环消费后清空
     bool wantApplyUpdate    = false;  // 更新已就绪且用户确认替换：退出主进程，
                                      // 由助手进程完成换文件（Update::Apply 已返回 true）
+
+    // ---- 设置页「测试翻译」的状态文本（仅主线程读写）----
+    std::wstring transTestText;         // 空 = 尚未测试过；非空在翻译卡片里直接显示
+    bool         transTestOk = false;   // true 显示绿色（测试成功），false 按错误/进行中颜色显示
 
     // ---- 反馈 ----
     std::string  errPopup;      // 模态错误框（UTF-8）

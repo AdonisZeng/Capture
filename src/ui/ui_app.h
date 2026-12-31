@@ -22,7 +22,7 @@ struct UiContext
     HWND       ownerHwnd = nullptr;   // 父窗口（目录对话框用）
     // 实际注册生效的全局热键（注册失败时为空串）
     std::wstring hotkeyCapture, hotkeyRecord, hotkeyShow, hotkeyPause, hotkeyAnnot,
-                 hotkeyLongShot;
+                 hotkeyLongShot, hotkeyTranslate;
     bool* hotkeyDirty = nullptr;   // 置 true 表示需要重新注册热键
 };
 
@@ -35,7 +35,8 @@ public:
     // 同步实际生效的热键文本（HotkeyManager::Apply 之后调用）
     void SetHotkeyText(const std::wstring& capture, const std::wstring& record,
                        const std::wstring& show, const std::wstring& pause,
-                       const std::wstring& annot, const std::wstring& longShot);
+                       const std::wstring& annot, const std::wstring& longShot,
+                       const std::wstring& translate);
     // 切换到指定页面（0=截屏 1=录屏 2=设置）
     void SetPage(int page);
     // 设置页是否有热键行正在捕获按键（捕获期间主循环须吞掉 WM_HOTKEY，

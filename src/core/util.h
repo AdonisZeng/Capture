@@ -30,6 +30,13 @@ std::string  WideToUtf8Str(const std::wstring& s);
 // （substr 按字节切汉字会残留半个字符，界面显示为乱码方块）
 std::string  TruncateUtf8(const std::string& s, size_t maxBytes);
 
+// ---- 敏感字符串保护（DPAPI：绑定当前 Windows 用户）----
+// 明文 std::wstring -> DPAPI 密文 -> Base64 ASCII（可安全写进 settings.json 或日志以外的文件）。
+// 空输入返回空串；加密失败返回空串。换电脑/换 Windows 账户后无法解密（解出空串）。
+std::wstring ProtectSecretB64(const std::wstring& plain);
+// Base64 密文 -> 解密还原明文；空输入或解密失败（换机器/换用户/数据损坏）返回空串。
+std::wstring UnprotectSecretB64(const std::wstring& b64);
+
 // ---- COM ----
 // COM 套间作用域守卫：函数内做一次性 COM 调用（WIC / WASAPI 等）前构造，
 // 保证当前线程已初始化 COM。线程未初始化时接管（析构配对 CoUninitialize）；

@@ -229,13 +229,14 @@ void HotkeyManager::Apply(HWND hwnd, Settings& s)
     hwnd_ = hwnd;
 
     // 所有热键必须互不相同：逐个绑定，与已生效者重复的（后注册者）解绑
-    constexpr int N = 6;
+    constexpr int N = 7;
     const int ids[N] = { HK_CAPTURE_ID, HK_RECORD_ID, HK_SHOW_ID, HK_PAUSE_ID, HK_ANNOT_ID,
-                         HK_LONGSHOT_ID };
+                         HK_LONGSHOT_ID, HK_TRANSLATE_ID };
     std::wstring* outs[N] = { &s.hotkeyCapture, &s.hotkeyRecord, &s.hotkeyShow,
-                              &s.hotkeyPause, &s.hotkeyAnnot, &s.hotkeyLongShot };
+                              &s.hotkeyPause, &s.hotkeyAnnot, &s.hotkeyLongShot,
+                              &s.hotkeyTranslate };
     std::wstring results[N];
-    bool oks[N] = { false, false, false, false, false, false };
+    bool oks[N] = { false, false, false, false, false, false, false };
     std::string errors;
 
     for (int i = 0; i < N; ++i)
@@ -272,16 +273,19 @@ void HotkeyManager::Apply(HWND hwnd, Settings& s)
     boundPause_   = oks[3];
     boundAnnot_   = oks[4];
     boundLongShot_ = oks[5];
+    boundTranslate_ = oks[6];
     idCapture_ = oks[0] ? ids[0] : 0;
     idRecord_  = oks[1] ? ids[1] : 0;
     idShow_    = oks[2] ? ids[2] : 0;
     idPause_   = oks[3] ? ids[3] : 0;
     idAnnot_   = oks[4] ? ids[4] : 0;
     idLongShot_ = oks[5] ? ids[5] : 0;
+    idTranslate_ = oks[6] ? ids[6] : 0;
 
-    LOG_INFO(L"全局热键生效值: 截图=%ls 录制=%ls 显示=%ls 暂停=%ls 标注=%ls 长截屏=%ls",
+    LOG_INFO(L"全局热键生效值: 截图=%ls 录制=%ls 显示=%ls 暂停=%ls 标注=%ls 长截屏=%ls 翻译=%ls",
              s.hotkeyCapture.c_str(), s.hotkeyRecord.c_str(), s.hotkeyShow.c_str(),
-             s.hotkeyPause.c_str(), s.hotkeyAnnot.c_str(), s.hotkeyLongShot.c_str());
+             s.hotkeyPause.c_str(), s.hotkeyAnnot.c_str(), s.hotkeyLongShot.c_str(),
+             s.hotkeyTranslate.c_str());
     if (!errors.empty())
         // %hs = 窄串。宽字符格式串里 %s 对应 wchar_t*，传 std::string::c_str()
         // 会被当 UTF-16 读过缓冲末尾（heap 越界读，运气差直接崩）
@@ -298,6 +302,8 @@ void HotkeyManager::Unregister()
     if (idPause_)   { UnregisterHotKey(hwnd_, idPause_);   idPause_   = 0; }
     if (idAnnot_)   { UnregisterHotKey(hwnd_, idAnnot_);   idAnnot_   = 0; }
     if (idLongShot_){ UnregisterHotKey(hwnd_, idLongShot_); idLongShot_ = 0; }
+    if (idTranslate_){ UnregisterHotKey(hwnd_, idTranslate_); idTranslate_ = 0; }
     boundCapture_ = boundRecord_ = boundShow_ = boundPause_ = boundAnnot_ = false;
     boundLongShot_ = false;
+    boundTranslate_ = false;
 }

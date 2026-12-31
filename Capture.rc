@@ -13,6 +13,21 @@
 
 IDI_CAPTURE             ICON    "ico\\Capture.ico"
 
+// 区域截屏快捷操作栏图标（内嵌 PNG 资源，单文件 exe 直接内置）
+IDR_BAR_COPY       RCDATA  "img\\bar_icons\\copy.png"
+IDR_BAR_SAVE       RCDATA  "img\\bar_icons\\save.png"
+IDR_BAR_SAVE_AS    RCDATA  "img\\bar_icons\\save_as.png"
+IDR_BAR_MOSAIC     RCDATA  "img\\bar_icons\\mosaic.png"
+IDR_BAR_ANNOTATE   RCDATA  "img\\bar_icons\\annotate.png"
+IDR_BAR_OCR        RCDATA  "img\\bar_icons\\ocr.png"
+IDR_BAR_TRANSLATE  RCDATA  "img\\bar_icons\\translate.png"
+IDR_BAR_SHARE      RCDATA  "img\\bar_icons\\share.png"
+IDR_BAR_PIN        RCDATA  "img\\bar_icons\\pin.png"
+IDR_BAR_LONGSHOT   RCDATA  "img\\bar_icons\\longshot.png"
+IDR_BAR_CLOSE      RCDATA  "img\\bar_icons\\close.png"
+IDR_BAR_WECHAT     RCDATA  "img\\bar_icons\\wechat.png"
+IDR_BAR_QQ         RCDATA  "img\\bar_icons\\qq.png"
+
 // 版本信息：资源管理器「属性 -> 详细信息」与任务管理器「详细信息」页读这张表。
 // FILEVERSION/PRODUCTVERSION 必须是 4 段十进制，第 4 段固定 0（本项目无修订号概念）。
 // 字符串表用 0804（中文简体）+ 04B0（UTF-16）的语言/编码组合，VarFileInfo 的

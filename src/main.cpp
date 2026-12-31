@@ -41,6 +41,7 @@
 #include "core/cli.h"
 #include "core/share.h"
 #include "ocr/ocr.h"
+#include "translate/translate.h"
 #include "ui/ocr_window.h"
 #include "ui/pin_window.h"
 #include "ui/overlay_bar.h"
@@ -114,6 +115,7 @@ static bool      g_shotRestoreWin = false; // 框选结束后是否需要恢复�
 // 本次截图是否为「长截屏」入口（热键/按钮）。长截屏仍需框选选区域，
 // 区别只在框选里预先选中「长截屏」动作，省去用户再点一次操作栏按钮
 static bool      g_shotLongShot = false;
+static bool      g_shotTranslate = false;   // 本次截图是否为「截图翻译」热键/按钮入口
 // 本次截图已为「等帧超时 / 纯黑底图」重建过几次 WGC 会话（防无限重试，BeginShot 时清零）
 static int       g_shotRetry = 0;
 constexpr int    kShotMaxCaptureRetries = 3;
@@ -399,7 +401,7 @@ static void UpdatePreview()
 // ---------------------------------------------------------------------------
 // 截屏
 // ---------------------------------------------------------------------------
-static void DoShot(bool longShot = false);   // 定义在下方；主循环 WaitFrame 等帧完成后调用
+static void DoShot(bool longShot = false, bool translate = false);   // 定义在下方；主循环 WaitFrame 等帧完成后调用
 // 预览捕获启动（定义在 DoShot 之后）：长截屏要独占显示器，跑完靠它恢复预览
 static bool StartPreviewCapture(std::wstring& err);
 // 预览/截图捕获异常时的原地自愈重启（重解析当前显示器 HMONITOR 并新建 WGC 会话；录制中拒绝执行）
@@ -450,8 +452,9 @@ static void BeginShot()
     if (g_shotPhase != ShotPhase::None)
         return;   // 上一次框选还没结束（理论上不会，框选是模态的）
 
-    // 识别结果窗也是置顶窗口：进框选前必须收起来，否则会出现在冻结帧里
+    // 识别/翻译结果窗也是置顶窗口：进框选前必须收起来，否则会出现在冻结帧里
     CloseOcrResultWindow();
+    CloseTranslateResultWindow();
 
     // 托盘/最小化状态下窗口本就不可见，画面里没有本程序窗口，可直接截
     g_shotRestoreWin = IsWindowVisible(g_hwnd) && !IsIconic(g_hwnd);
@@ -945,7 +948,7 @@ static bool BeginShotSave(const ImageBGRA& img, const std::wstring& path, int fm
 
 // 真正执行：抓帧 -> 框选（含快捷操作栏与标注/长截屏）-> 按所选动作输出
 // longShot = true 时框选一确认就直接进长截屏（热键/按钮入口），否则等用户点操作栏
-static void DoShot(bool longShot)
+static void DoShot(bool longShot, bool translate)
 {
     g_shotPhase = ShotPhase::None;
 
@@ -971,7 +974,8 @@ static void DoShot(bool longShot)
                      g_shotRetry, kShotMaxCaptureRetries);
             g_shotFrameMark = g_st.frameCount.load();
             g_shotHideTick = GetTickCount64();
-            g_shotLongShot = longShot;   // 主循环下一轮 DoShot 从这里取回长截屏意图
+            g_shotLongShot = longShot;   // 主循环下一轮 DoShot 从这里取回长截屏/翻译意图
+            g_shotTranslate = translate;
             g_shotPhase = ShotPhase::WaitFrame;
             return;
         }
@@ -999,7 +1003,7 @@ static void DoShot(bool longShot)
                                     std::wstring err;
                                     if (!StartPreviewCapture(err))
                                         LOG_WARN(L"长截屏后恢复预览捕获失败: %ls", err.c_str());
-                                });
+                                }, translate);
     if (!ok)
     {
         // 取消是用户主动选择，给一次可见反馈，否则会以为程序没反应
@@ -1157,12 +1161,34 @@ static void DoShot(bool longShot)
         }
         else
         {
-            // 先出结果窗并显示进度，识别完成后由主循环回填
+            // 先出结果窗并显示进度，识别完成后由主循环回填；按设置页选择的 OCR 识别语言识别
             ShowOcrResultWindow(g_hwnd, L"正在识别文字…", true, false);
-            if (!StartOcr(g_st.lastShot))
+            if (!StartOcr(g_st.lastShot, g_cfg.ocrLangTag))
             {
                 SetOcrResultWindowText(L"启动文字识别失败，请查看日志", false, false);
                 LOG_ERR(L"文字识别: 启动失败");
+            }
+        }
+    }
+    else if (action == SnipAction::Translate)
+    {
+        // 截图翻译：OCR + 云端翻译在工作线程串行执行，结果窗展示进度与译文
+        std::wstring cfgErr;
+        if (!ValidateTranslateConfig(g_cfg, cfgErr))
+        {
+            ShowTranslateResultError(g_hwnd, cfgErr);
+        }
+        else if (TranslateBusy())
+        {
+            ShowTranslateResultError(g_hwnd, L"上一次翻译还在进行中，请稍候再试。");
+        }
+        else
+        {
+            ShowTranslateResultWindow(g_hwnd, L"正在识别文字…");
+            if (!StartTranslate(g_st.lastShot, g_cfg))
+            {
+                SetTranslateResultOutcome(false, L"", L"启动翻译任务失败，请查看日志");
+                LOG_ERR(L"翻译: 启动任务失败");
             }
         }
     }
@@ -1283,7 +1309,10 @@ static void RequestStartRecording()
     g_recCropValid = false;
     // 区域框选同样会隐藏主窗口并抓冻结帧：先收起识别结果窗，避免它被拍进去
     if (g_cfg.captureSource == CapRegion)
+    {
         CloseOcrResultWindow();
+        CloseTranslateResultWindow();
+    }
     if (g_cfg.captureSource == CapRegion &&
         IsWindowVisible(g_hwnd) && !IsIconic(g_hwnd))
     {
@@ -1589,8 +1618,9 @@ static void StartRecording()
 {
     if (g_st.IsBusy())
         return;
-    // 识别结果窗是置顶窗口，录屏会把它一起录进去；开始录制前统一收起
+    // 识别/翻译结果窗是置顶窗口，录屏会把它一起录进去；开始录制前统一收起
     CloseOcrResultWindow();
+    CloseTranslateResultWindow();
     LOG_INFO(L"用户请求开始录制");
 
     Microsoft::WRL::ComPtr<ID3D11Texture2D> tex;
@@ -2070,7 +2100,8 @@ static void ApplyHotkeys()
 {
     g_hotkey.Apply(g_hwnd, g_cfg);
     g_ui.SetHotkeyText(g_cfg.hotkeyCapture, g_cfg.hotkeyRecord, g_cfg.hotkeyShow,
-                       g_cfg.hotkeyPause, g_cfg.hotkeyAnnot, g_cfg.hotkeyLongShot);
+                       g_cfg.hotkeyPause, g_cfg.hotkeyAnnot, g_cfg.hotkeyLongShot,
+                       g_cfg.hotkeyTranslate);
     SaveSettings(g_cfg);
 }
 
@@ -2248,6 +2279,10 @@ static LRESULT WINAPI WndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam)
         case HK_LONGSHOT_ID:
             // 长截屏：同样先框选选区域，确认后自动进长截屏
             g_st.wantLongShot = true;
+            break;
+        case HK_TRANSLATE_ID:
+            // 截图翻译：框选确认后直接自动 OCR + 翻译
+            g_st.wantTranslate = true;
             break;
         case HK_RECORD_ID:
             if (g_st.saving)
@@ -2747,23 +2782,36 @@ int WINAPI wWinMain(
         }
         // 必须排在 BeginShot 之前：下面那一段会无条件清掉 wantShot 并直接进框选，
         // 拦在后面永远不生效（表现为「先弹一层截图遮罩，紧接着再弹一层区域遮罩」）
-        if (g_st.wantShot && g_recPhase != RecPhase::None)
+        if ((g_st.wantShot || g_st.wantTranslate) && g_recPhase != RecPhase::None)
         {
             // 区域框选中：截图的遮罩会与它抢全屏，先拦下（用户可稍后再截）
             g_st.wantShot = false;
+            g_st.wantTranslate = false;
             g_st.SetToast(L"正在选择录制区域，请先完成或取消");
         }
         if (g_st.wantShot)
         {
             g_st.wantShot = false;
-            g_st.wantLongShot = false;   // 普通截图优先，顺手清掉长截屏请求
+            g_st.wantLongShot = false;
+            g_st.wantTranslate = false;
             g_shotLongShot = false;
+            g_shotTranslate = false;
             BeginShot();
         }
         if (g_st.wantLongShot)
         {
             g_st.wantLongShot = false;
+            g_st.wantTranslate = false;
             g_shotLongShot = true;
+            g_shotTranslate = false;
+            BeginShot();
+        }
+        if (g_st.wantTranslate)
+        {
+            g_st.wantTranslate = false;
+            g_st.wantLongShot = false;
+            g_shotLongShot = false;
+            g_shotTranslate = true;
             BeginShot();
         }
         if (g_shotPhase == ShotPhase::WaitFrame)
@@ -2774,8 +2822,10 @@ int WINAPI wWinMain(
             if (g_st.frameCount.load() >= g_shotFrameMark + 2)
             {
                 const bool ls = g_shotLongShot;
+                const bool tr = g_shotTranslate;
                 g_shotLongShot = false;
-                DoShot(ls);
+                g_shotTranslate = false;
+                DoShot(ls, tr);
             }
             else if (waited >= 500)
             {
@@ -2785,8 +2835,10 @@ int WINAPI wWinMain(
                 {
                     // 最小化窗口 WGC 不出帧属正常，直接用最近一帧进框选
                     const bool ls = g_shotLongShot;
+                    const bool tr = g_shotTranslate;
                     g_shotLongShot = false;
-                    DoShot(ls);
+                    g_shotTranslate = false;
+                    DoShot(ls, tr);
                 }
                 else if (!g_st.IsBusy() && g_recPhase == RecPhase::None &&
                          g_shotRetry < kShotMaxCaptureRetries)
@@ -2802,6 +2854,7 @@ int WINAPI wWinMain(
                 {
                     g_shotPhase = ShotPhase::None;
                     g_shotLongShot = false;
+                    g_shotTranslate = false;
                     RestoreWindowAfterShot();
                     ReportShotFailure(L"屏幕捕获长时间没有新画面，已放弃本次截图。请重试或重启软件。");
                 }
@@ -3158,6 +3211,69 @@ int WINAPI wWinMain(
             }
         }
 
+        // ---- 截图翻译进度与结果 ----
+        if (TranslateBusy())
+        {
+            int stage = 0, chunkCur = 0, chunkTotal = 0;
+            GetTranslateProgress(stage, chunkCur, chunkTotal);
+            if (stage != 2)
+            {
+                SetTranslateResultStage(L"正在识别文字…");
+            }
+            else
+            {
+                std::wstring s = L"正在云端翻译…";
+                if (chunkTotal > 1 && chunkCur > 0)
+                    s = L"正在翻译（第 " + std::to_wstring(chunkCur) + L"/" +
+                        std::to_wstring(chunkTotal) + L" 段）…";
+                SetTranslateResultStage(s);
+            }
+        }
+        {
+            TranslateOutcome tr;
+            if (PollTranslate(tr))
+            {
+                if (tr.wasTest)
+                {
+                    g_st.transTestOk = tr.ok;
+                    g_st.transTestText = tr.ok ? (L"测试成功！译文示例：" + tr.text)
+                                               : (L"测试失败：" + tr.error);
+                }
+                else
+                {
+                    if (tr.ok && tr.charsUsed > 0)
+                    {
+                        SYSTEMTIME stNow{};
+                        GetLocalTime(&stNow);
+                        wchar_t mbuf[16]{};
+                        swprintf_s(mbuf, L"%04d-%02d", (int)stNow.wYear, (int)stNow.wMonth);
+                        if (g_cfg.transUsageMonth != mbuf)
+                        {
+                            g_cfg.transUsageMonth = mbuf;
+                            g_cfg.transUsageChars = 0;
+                        }
+                        const long long sum = (long long)g_cfg.transUsageChars + tr.charsUsed;
+                        g_cfg.transUsageChars = (sum > 2000000000LL) ? 2000000000 : (int)sum;
+                        SaveSettings(g_cfg);
+                    }
+                    if (TranslateResultWindowVisible())
+                    {
+                        SetTranslateResultOutcome(tr.ok, tr.originalText,
+                                                  tr.ok ? tr.text : tr.error);
+                        if (tr.ok)
+                            g_st.SetToast(L"翻译完成");
+                    }
+                    else
+                    {
+                        if (tr.ok)
+                            g_st.SetToast(L"翻译已完成");
+                        else
+                            g_st.errPopup = WideToUtf8Str(tr.error);
+                    }
+                }
+            }
+        }
+
         // ---- UI 帧 ----
         // 设备已丢失时跳过整段渲染：死设备上绘制无意义，且 ImGui DX11 后端
         // 在 Map 失败时的行为不保证；保存流程（帧末 Finalize）照常推进
@@ -3205,10 +3321,12 @@ int WINAPI wWinMain(
     LOG_INFO(L"消息循环结束, 开始清理资源");
     // 识别结果窗与贴图窗口都不归主窗口所有，必须显式销毁；工作线程在退出前收尾
     CloseOcrResultWindow();
+    CloseTranslateResultWindow();
     CloseAllPinWindows();
     LiveAnnotShutdown();
     OverlayBarShutdown();
     ShutdownOcr();
+    ShutdownTranslate();
     // 异步保存线程兜底（正常退出时保存早已完成，此处 join 立即返回）
     if (g_saveThread.joinable())
         g_saveThread.join();
